@@ -49,7 +49,9 @@ class RepairApiwaySendStatus extends Command
                         continue;
                     }
 
-                    $unconfirmed = ApiwaySendResponse::bodyLeavesItOpen($message->meta);
+                    // Every row this finds is from before the core cancelled
+                    // what it timed out on, so those may have gone out.
+                    $unconfirmed = ApiwaySendResponse::bodyLeavesItOpen($message->meta, timeoutCancels: false);
                     $counts[$unconfirmed ? ApiwaySendQueue::UNCONFIRMED : ApiwaySendQueue::FAILED]++;
 
                     if ($dryRun) {

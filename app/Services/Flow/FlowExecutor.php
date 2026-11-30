@@ -86,6 +86,7 @@ use App\Services\Crm\LeadService;
 use App\Services\Crm\TaskService;
 use App\Services\Live\LiveActivity;
 use App\Services\Media\MediaStorage;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use App\Services\Message\Apiway\ButtonReply;
 use App\Services\Message\ApiwaySendQueue;
 use App\Services\Message\InteractiveDelivery;
@@ -7068,7 +7069,8 @@ class FlowExecutor
      */
     protected function deliverAiMedia(FlowState $flowState, FlowNode $node, int $generationId): void
     {
-        $lock = Cache::lock("ai-media:{$flowState->id}:{$node->id}", 120);
+        // Held through the sends, so it must outlast the job doing them.
+        $lock = Cache::lock("ai-media:{$flowState->id}:{$node->id}", ApiwaySendHttp::JOB_TIMEOUT);
 
         if (! $lock->get()) {
             GenerateFlowMedia::dispatch($generationId)->delay(now()->addSeconds(3));

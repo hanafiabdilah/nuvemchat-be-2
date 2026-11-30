@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Log;
@@ -35,7 +36,7 @@ class RunAiAgentTurn implements ShouldQueue
     public int $tries = 20;
 
     /** Above the hub's own request timeout, with the send that follows it. */
-    public int $timeout = 240;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     /** How long to stand back when another turn holds the conversation. */
     private const RETRY_SECONDS = 10;

@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 
@@ -22,7 +23,7 @@ class SendAiFollowUp implements ShouldQueue
     public int $tries = 1;
 
     /** Above the hub's own request timeout, with the send that follows it. */
-    public int $timeout = 240;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     public function __construct(
         public int $flowStateId,

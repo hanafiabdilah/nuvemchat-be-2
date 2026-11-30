@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\IncidentDelivery;
 use App\Services\Incident\IncidentSender;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -27,7 +28,7 @@ class SendIncidentNotice implements ShouldQueue
 
     public int $tries = 1;
 
-    public int $timeout = 120;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     public function __construct(public int $deliveryId) {}
 

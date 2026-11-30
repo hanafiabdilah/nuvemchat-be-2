@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Log;
@@ -33,7 +34,7 @@ class RunFlowIntervalNode implements ShouldQueue
      * ⚠️ A job that outlives its timeout does not merely fail — `queue:work`
      * exits and everything behind it waits for the container to come back.
      */
-    public int $timeout = 180;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     public function __construct(
         public int $flowStateId,

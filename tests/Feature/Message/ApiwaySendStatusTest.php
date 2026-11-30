@@ -25,10 +25,12 @@ use App\Models\Tenant;
 use App\Models\User;
 use App\Services\Broadcast\BroadcastSender;
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use App\Services\Message\ApiwaySendQueue;
 use App\Services\Message\MessageService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -69,6 +71,12 @@ function sendStatusRejected(): array
     return ['error' => 'whatsapp_rejected', 'message' => 'O WhatsApp recusou o envio (código 403).'];
 }
 
+/** What a proxy in front of the core answers: it says nothing about the send. */
+function sendStatusLost(): string
+{
+    return '<html>502 Bad Gateway</html>';
+}
+
 function sendStatusAccepted(): array
 {
     return ['success' => true, 'data' => ['code' => 200, 'data' => ['Details' => 'Sent', 'Id' => '3EB0OK'], 'success' => true]];
@@ -107,12 +115,20 @@ function fakeSendStatusCore(array ...$answers): object
     $calls = new class
     {
         public array $payloads = [];
+
+        /** @var list<string> */
+        public array $keys = [];
+
+        /** @var list<int|float> */
+        public array $timeouts = [];
     };
 
     Http::fake([
         'cdn.example.com/*' => Http::response('%PDF-1.4', 200, ['Content-Type' => 'application/pdf']),
-        '*/v1/message/*' => function ($request) use ($calls, $answers) {
+        '*/v1/message/*' => function ($request, array $options) use ($calls, $answers) {
             $calls->payloads[] = $request->data();
+            $calls->keys[] = $request->header('Idempotency-Key')[0] ?? '';
+            $calls->timeouts[] = $options['timeout'] ?? 0;
             [$body, $status] = $answers[min(count($calls->payloads), count($answers)) - 1];
 
             return Http::response($body, $status);
@@ -148,11 +164,13 @@ test('a refused text is an error in our words, and leaves no message behind', fu
     'WhatsApp said no' => [fn () => sendStatusRejected(), 502, 'whatsapp_rejected'],
     'not a WhatsApp number' => [['error' => 'not_found', 'message' => 'number not on whatsapp'], 404, 'number_not_on_whatsapp'],
     // Timed out looking the number up, which happens before anything is sent.
-    'timeout before sending' => [fn () => sendStatusTimeout('/user/check'), 502, 'apiway_instance_offline'],
+    'timeout before sending' => [fn () => sendStatusTimeout('/user/check'), 502, 'apiway_send_timeout'],
     'core could not reach the node' => [['error' => 'node_error', 'message' => 'node unreachable: Post "http://10.0.0.1:8080/chat/send/text": dial tcp 10.0.0.1:8080: i/o timeout'], 502, 'apiway_instance_offline'],
-    // The upload comes before the message, so not even a timeout there is open.
-    'upload to WhatsApp failed' => [['error' => 'node_error', 'message' => 'failed to upload file: failed to execute request: Post "https://media-gru1-1.cdn.whatsapp.net/mms/document/x": context deadline exceeded'], 502, 'apiway_instance_offline'],
+    // The upload comes before the message, so not even a lost answer there is open.
+    'upload to WhatsApp failed' => [['error' => 'node_error', 'message' => 'failed to upload file: failed to execute request: Post "https://media-gru1-1.cdn.whatsapp.net/mms/document/x": unexpected EOF'], 502, 'apiway_instance_offline'],
     'number lookup lost its connection' => [['error' => 'node_error', 'message' => 'failed to check if users are on WhatsApp: failed to send usync query: websocket disconnected before info query returned response'], 502, 'apiway_instance_offline'],
+    // Since 30 Nov 2026 the core cancels what it times out on.
+    'timeout while sending' => [fn () => sendStatusTimeout('/chat/send/text'), 504, 'apiway_send_timeout'],
     'node without a session' => [['error' => 'node_error', 'message' => 'no session'], 502, 'apiway_instance_offline'],
     'number disconnected' => [['error' => 'instance_not_connected', 'message' => 'A instância está desconectada do WhatsApp. Leia o QR code ou use o código de pareamento para reconectar o número.'], 409, 'apiway_instance_unpaired'],
     'a 200 that says it failed' => [['success' => false, 'error' => 'whatsapp_rejected'], 200, 'whatsapp_rejected'],
@@ -189,79 +207,126 @@ test('the agent gets the reason instead of a message with a tick', function () {
 
 // ── Nobody knows ────────────────────────────────────────────────────────────
 
-test('a PDF that times out is stored as unconfirmed, not as sent', function () {
-    $core = fakeSendStatusCore([sendStatusTimeout('/chat/send/document'), 502]);
+test('a send whose answer was lost is stored as unconfirmed, not as sent', function () {
+    fakeSendStatusCore([sendStatusLost(), 502]);
 
     $message = (new MessageService)->sendDocument(sendStatusConversation(), ['media_url' => SEND_STATUS_MEDIA, 'message' => 'Parte 1'])->fresh();
 
-    expect($core->payloads)->toHaveCount(2)
-        ->and($message->external_id)->toBeNull()
+    expect($message->external_id)->toBeNull()
         ->and($message->error)->toBeNull()
         ->and($message->attachment)->toEndWith('Figurinhas.pdf')
-        ->and($message->meta[ApiwaySendQueue::META_KEY]['status'])->toBe('unconfirmed');
-
-    $sent = (new MessageResource($message))->resolve();
-
-    expect($sent['meta']['send_queue']['status'])->toBe('unconfirmed')
-        // The core's node address is stored for diagnosis and goes no further.
-        ->and(json_encode($sent))->not->toContain('185.14');
+        ->and($message->meta[ApiwaySendQueue::META_KEY]['status'])->toBe('unconfirmed')
+        ->and((new MessageResource($message))->resolve()['meta']['send_queue']['status'])->toBe('unconfirmed');
 });
 
-test('every kind of media stores a timeout as unconfirmed', function (string $method, string $url, string $path) {
-    fakeSendStatusCore([sendStatusTimeout($path), 502]);
+test('the core\'s node address never leaves the server', function () {
+    fakeSendStatusCore([['error' => 'node_error', 'message' => 'node unreachable: Post "http://185.14.238.35:8080/chat/send/text": unexpected EOF'], 502]);
+
+    $message = (new MessageService)->sendMessage(sendStatusConversation(), ['message' => 'Oi'])->fresh();
+
+    expect(ApiwaySendQueue::isUnconfirmed($message->meta))->toBeTrue()
+        ->and(json_encode((new MessageResource($message))->resolve()))->not->toContain('185.14');
+});
+
+test('every kind of media stores a lost answer as unconfirmed', function (string $method, string $url) {
+    fakeSendStatusCore([sendStatusLost(), 502]);
 
     $message = (new MessageService)->{$method}(sendStatusConversation(), ['media_url' => $url]);
 
     expect(ApiwaySendQueue::isUnconfirmed($message->meta))->toBeTrue()
         ->and($message->external_id)->toBeNull();
 })->with([
-    ['sendImage', 'https://cdn.example.com/a.png', '/chat/send/image'],
-    ['sendAudio', 'https://cdn.example.com/a.mp3', '/chat/send/audio'],
-    ['sendVideo', 'https://cdn.example.com/a.mp4', '/chat/send/video'],
+    ['sendImage', 'https://cdn.example.com/a.png'],
+    ['sendAudio', 'https://cdn.example.com/a.mp3'],
+    ['sendVideo', 'https://cdn.example.com/a.mp4'],
 ]);
 
-test('a page that is not the core\'s answer says nothing about the send, unless it turned it away', function () {
-    Http::fake(['*/v1/message/send-text*' => Http::sequence()
-        ->push('<html>502 Bad Gateway</html>', 502)
-        ->push('<html>413 Request Entity Too Large</html>', 413)]);
-    $conversation = sendStatusConversation();
+test('a proxy page that turned the request away is a refusal', function () {
+    fakeSendStatusCore(['<html>413 Request Entity Too Large</html>', 413]);
 
-    $message = (new MessageService)->sendMessage($conversation, ['message' => 'Oi']);
-    expect(ApiwaySendQueue::isUnconfirmed($message->meta))->toBeTrue();
-
-    expect(fn () => (new MessageService)->sendMessage($conversation, ['message' => 'Oi']))
+    expect(fn () => (new MessageService)->sendMessage(sendStatusConversation(), ['message' => 'Oi']))
         ->toThrow(UpstreamServiceException::class);
 });
 
-// ── Two attempts ────────────────────────────────────────────────────────────
+test('our own side giving up is unconfirmed, but never getting through is not', function () {
+    $conversation = sendStatusConversation();
 
-test('a second attempt that works is simply sent', function () {
-    $core = fakeSendStatusCore([sendStatusTimeout('/chat/send/image'), 502], [sendStatusAccepted(), 200]);
+    Http::fake(['*/v1/message/*' => Http::sequence()
+        ->pushFailedConnection('cURL error 28: Operation timed out after 75001 milliseconds with 0 bytes received')
+        ->pushFailedConnection('cURL error 7: Failed to connect to whats-api.ipbr.pro port 443')]);
 
-    $message = (new MessageService)->sendImage(sendStatusConversation(), ['media_url' => 'https://cdn.example.com/a.png']);
+    expect(ApiwaySendQueue::isUnconfirmed((new MessageService)->sendMessage($conversation, ['message' => 'Oi'])->meta))->toBeTrue();
 
-    expect($core->payloads[1]['image'])->toStartWith('data:')
+    expect(fn () => (new MessageService)->sendMessage($conversation, ['message' => 'Oi']))
+        ->toThrow(UpstreamServiceException::class);
+    expect(sendStatusOutgoing($conversation)->count())->toBe(1);
+});
+
+// ── Two attempts, one key ───────────────────────────────────────────────────
+
+test('a file that fails by URL goes again as the file itself, with the same key', function (string $method, string $field, string $url, string $prefix) {
+    $core = fakeSendStatusCore([sendStatusTimeout("/chat/send/{$field}"), 504], [sendStatusAccepted(), 200]);
+
+    $message = (new MessageService)->{$method}(sendStatusConversation(), ['media_url' => $url]);
+
+    expect($core->payloads)->toHaveCount(2)
+        ->and($core->payloads[0][$field])->toBe($url)
+        ->and($core->payloads[1][$field])->toBe($prefix.base64_encode('%PDF-1.4'))
+        ->and($core->keys[0])->toMatch('/^[0-9a-f-]{36}$/')
+        ->and($core->keys[1])->toBe($core->keys[0])
+        ->and($core->timeouts)->toBe([ApiwaySendHttp::TIMEOUT, ApiwaySendHttp::TIMEOUT])
         ->and($message->external_id)->toBe('3EB0OK')
         ->and($message->meta)->not->toHaveKey(ApiwaySendQueue::META_KEY);
+})->with([
+    ['sendDocument', 'document', SEND_STATUS_MEDIA, 'data:application/pdf;base64,'],
+    ['sendDocument', 'document', 'https://cdn.example.com/Planilha.xlsx', 'data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,'],
+    ['sendVideo', 'video', 'https://cdn.example.com/a.mp4', 'data:video/mp4;base64,'],
+    ['sendAudio', 'audio', 'https://cdn.example.com/a.mp3', 'data:audio/mpeg;base64,'],
+]);
+
+test('every message has a key of its own', function () {
+    $core = fakeSendStatusCore([sendStatusAccepted(), 200]);
+    $conversation = sendStatusConversation();
+
+    (new MessageService)->sendMessage($conversation, ['message' => 'Um']);
+    (new MessageService)->sendMessage($conversation, ['message' => 'Dois']);
+
+    expect(array_unique($core->keys))->toHaveCount(2)
+        ->and($core->keys)->not->toContain('');
 });
 
-test('a refusal after a timeout does not prove the customer got nothing', function () {
-    fakeSendStatusCore([sendStatusTimeout('/chat/send/image'), 502], [sendStatusRejected(), 502]);
+test('a document an agent uploads goes inside the request, unless it is too big for it', function () {
+    $core = fakeSendStatusCore([sendStatusAccepted(), 200]);
+    $conversation = sendStatusConversation();
 
-    $message = (new MessageService)->sendImage(sendStatusConversation(), ['media_url' => 'https://cdn.example.com/a.png']);
+    (new MessageService)->sendDocument($conversation, ['document' => UploadedFile::fake()->createWithContent('Contrato.pdf', '%PDF-1.4 contrato')]);
+    (new MessageService)->sendDocument($conversation, ['document' => UploadedFile::fake()->createWithContent('Catalogo.pdf', '%PDF-1.4'.str_repeat('x', 14_000_000))]);
 
-    expect(ApiwaySendQueue::isUnconfirmed($message->meta))->toBeTrue();
+    expect($core->payloads[0]['document'])->toBe('data:application/pdf;base64,'.base64_encode('%PDF-1.4 contrato'))
+        ->and($core->payloads[0]['fileName'])->toBe('Contrato.pdf')
+        ->and($core->payloads[1]['document'])->toStartWith('http')->toEndWith('Catalogo.pdf');
 });
 
-test('the same holds when it was our side that stopped waiting', function () {
+test('a PDF that times out both ways was not delivered, and says so', function () {
+    $core = fakeSendStatusCore([sendStatusTimeout('/chat/send/document'), 504]);
+    $conversation = sendStatusConversation();
+
+    expect(fn () => (new MessageService)->sendDocument($conversation, ['media_url' => SEND_STATUS_MEDIA]))
+        ->toThrow(UpstreamServiceException::class, 'O envio demorou demais e foi cancelado');
+
+    expect($core->payloads)->toHaveCount(2)
+        ->and(sendStatusOutgoing($conversation)->count())->toBe(0);
+});
+
+test('an earlier attempt still running means nobody knows yet', function () {
     $calls = 0;
 
     Http::fake([
         'cdn.example.com/*' => Http::response('%PDF-1.4', 200, ['Content-Type' => 'application/pdf']),
         '*/v1/message/*' => function () use (&$calls) {
             return ++$calls === 1
-                ? throw new ConnectionException('cURL error 28: Operation timed out after 30001 milliseconds with 0 bytes received')
-                : Http::response(sendStatusRejected(), 502);
+                ? throw new ConnectionException('cURL error 28: Operation timed out after 75001 milliseconds with 0 bytes received')
+                : Http::response(['error' => 'idempotency_key_in_progress'], 409);
         },
     ]);
 
@@ -269,6 +334,41 @@ test('the same holds when it was our side that stopped waiting', function () {
 
     expect(ApiwaySendQueue::isUnconfirmed($message->meta))->toBeTrue();
 });
+
+test('a repeated answer to the first attempt is that message, sent once', function () {
+    $calls = 0;
+
+    Http::fake([
+        'cdn.example.com/*' => Http::response('%PDF-1.4', 200, ['Content-Type' => 'application/pdf']),
+        '*/v1/message/*' => function () use (&$calls) {
+            return ++$calls === 1
+                ? throw new ConnectionException('cURL error 28: Operation timed out after 75001 milliseconds with 0 bytes received')
+                : Http::response(sendStatusAccepted(), 200, ['Idempotent-Replayed' => 'true']);
+        },
+    ]);
+    $conversation = sendStatusConversation();
+
+    expect((new MessageService)->sendDocument($conversation, ['media_url' => SEND_STATUS_MEDIA])->external_id)->toBe('3EB0OK')
+        ->and(sendStatusOutgoing($conversation)->count())->toBe(1);
+});
+
+test('a refusal, or no connection, after a lost answer does not prove the customer got nothing', function (Closure $second) {
+    $calls = 0;
+
+    Http::fake([
+        'cdn.example.com/*' => Http::response('%PDF-1.4', 200, ['Content-Type' => 'application/pdf']),
+        '*/v1/message/*' => function () use (&$calls, $second) {
+            return ++$calls === 1 ? Http::response(sendStatusLost(), 502) : $second();
+        },
+    ]);
+
+    $message = (new MessageService)->sendImage(sendStatusConversation(), ['media_url' => 'https://cdn.example.com/a.png']);
+
+    expect(ApiwaySendQueue::isUnconfirmed($message->meta))->toBeTrue();
+})->with([
+    'refused' => [fn () => fn () => Http::response(sendStatusRejected(), 502)],
+    'no connection' => [fn () => fn () => throw new ConnectionException('cURL error 7: Failed to connect to whats-api.ipbr.pro')],
+]);
 
 test('a message the core queued is still a queued message', function () {
     Http::fake(['*/v1/message/send-text*' => Http::response(['messageId' => 'cbb0de34', 'status' => 'queued'], 202)]);
@@ -278,6 +378,31 @@ test('a message the core queued is still a queued message', function () {
     expect($message->meta[ApiwaySendQueue::META_KEY]['status'])->toBe('queued')
         ->and($message->external_id)->toBe('cbb0de34');
 });
+
+// ── Time limits ─────────────────────────────────────────────────────────────
+
+test('every job that sends outlasts one message and ends before the queue hands it to a second worker', function (string $job) {
+    $timeout = (new ReflectionClass($job))->getDefaultProperties()['timeout'];
+
+    expect($timeout)->toBeGreaterThanOrEqual(ApiwaySendHttp::BUDGET + 60)
+        ->and($timeout)->toBeLessThan(config('queue.connections.redis.retry_after'))
+        ->and($timeout)->toBeLessThan(config('queue.connections.database.retry_after'));
+})->with([
+    App\Jobs\RunFlowMessageNode::class,
+    App\Jobs\RunFlowTurn::class,
+    App\Jobs\RunFlowIntervalNode::class,
+    App\Jobs\RunFlowCallNode::class,
+    App\Jobs\RunAiAgentTurn::class,
+    App\Jobs\RunAiToolsPaymentBranch::class,
+    App\Jobs\RunReservationConfirmedBranch::class,
+    App\Jobs\AnnounceReservationDecision::class,
+    App\Jobs\SendAiFollowUp::class,
+    App\Jobs\CheckFlowReceipt::class,
+    App\Jobs\GenerateFlowMedia::class,
+    App\Jobs\SendIncidentNotice::class,
+    App\Jobs\RunBroadcastJob::class,
+    App\Jobs\RunIncidentOutreach::class,
+]);
 
 // ── Flows ───────────────────────────────────────────────────────────────────
 
@@ -314,7 +439,7 @@ function sendStatusNote(Conversation $conversation): array
 
 test('a flow stops at a PDF nobody confirmed, without sending it again or claiming it failed', function () {
     Queue::fake();
-    $core = fakeSendStatusCore([sendStatusTimeout('/chat/send/document'), 502]);
+    $core = fakeSendStatusCore([sendStatusLost(), 502]);
     $conversation = sendStatusConversation(status: ConversationStatus::Pending);
 
     $state = runSendStatusFlow($conversation, [
@@ -372,7 +497,7 @@ function sendStatusRecipient(Conversation $conversation, array $payload, string 
 }
 
 test('an unconfirmed campaign message is not offered for a retry, and its thread stays open', function () {
-    Http::fake(['*/v1/message/send-text*' => Http::response(sendStatusTimeout('/chat/send/text'), 502)]);
+    Http::fake(['*/v1/message/send-text*' => Http::response(sendStatusLost(), 502)]);
     $user = User::factory()->create();
     $conversation = sendStatusConversation($user);
     $user->connections()->attach($conversation->connection_id);
@@ -383,6 +508,38 @@ test('an unconfirmed campaign message is not offered for a retry, and its thread
     expect($recipient->fresh()->status)->toBe(RecipientStatus::Sent)
         ->and($recipient->fresh()->error)->toContain('did not confirm')
         ->and($conversation->fresh()->status)->toBe(ConversationStatus::Active);
+});
+
+test('a campaign batch whose sends turn slow gives the rest back for the next one', function () {
+    Queue::fake();
+    $user = User::factory()->create();
+    $conversation = sendStatusConversation($user);
+    $user->connections()->attach($conversation->connection_id);
+
+    $first = sendStatusRecipient($conversation, ['body' => 'Aviso'], 'text');
+    $rest = collect(range(1, 2))->map(fn (int $i) => BroadcastRecipient::create([
+        'broadcast_id' => $first->broadcast_id,
+        'contact_id' => $conversation->contact_id,
+        'conversation_id' => $conversation->id,
+        'address' => "thread-extra-{$i}",
+        'status' => RecipientStatus::Pending,
+    ]));
+    $first->broadcast->update(['total_recipients' => 3, 'resolve_after' => false]);
+
+    $sent = 0;
+    Http::fake(['*/v1/message/send-text*' => function () use (&$sent) {
+        $sent++;
+        test()->travel(ApiwaySendHttp::BATCH_SECONDS)->seconds();
+
+        return Http::response(sendStatusAccepted());
+    }]);
+
+    (new App\Jobs\RunBroadcastJob($first->broadcast_id))->handle(app(BroadcastSender::class));
+
+    expect($sent)->toBe(1)
+        ->and($first->fresh()->status)->toBe(RecipientStatus::Sent)
+        ->and($rest->map(fn ($r) => $r->fresh()->status)->all())->toBe([RecipientStatus::Pending, RecipientStatus::Pending]);
+    Queue::assertPushed(App\Jobs\RunBroadcastJob::class, 1);
 });
 
 test('a refused campaign message is a failed one', function () {

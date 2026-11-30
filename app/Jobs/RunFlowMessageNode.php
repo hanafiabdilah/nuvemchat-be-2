@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Log;
@@ -40,13 +41,10 @@ class RunFlowMessageNode implements ShouldQueue
      * that outlives it does not merely fail — the `queue:work` process exits, so
      * everything queued behind it waits for the container to come back. A media
      * bubble can legitimately take a while (a URL send that times out, then a
-     * download and re-upload), which is close enough to the worker's 60s default
-     * to be worth stating here rather than inheriting.
-     *
-     * Two minutes is also the point past which a bubble is not worth delivering:
-     * the customer has moved on.
+     * download and a second send), and the last one hands straight on to the
+     * next nodes, which may send too. See ApiwaySendHttp for the arithmetic.
      */
-    public int $timeout = 120;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     /**
      * How many sends of this bubble have already failed.

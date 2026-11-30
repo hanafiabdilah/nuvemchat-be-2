@@ -437,6 +437,12 @@ final class UpstreamError
     private static function apiwayCore(string $m, string $code): ?array
     {
         return match (true) {
+            $code === 'send_timeout' => [
+                'apiway_send_timeout',
+                'O envio demorou demais e foi cancelado, então a mensagem não foi entregue. Tente novamente.',
+                502,
+            ],
+
             $code === 'whatsapp_rejected' => [
                 'whatsapp_rejected',
                 'O WhatsApp recusou esta mensagem, então ela não foi entregue.',

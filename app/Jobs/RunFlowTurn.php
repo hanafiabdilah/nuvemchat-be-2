@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\Conversation;
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Log;
@@ -43,7 +44,7 @@ class RunFlowTurn implements ShouldQueue
      * plus the channel calls around it, so the worker's own limit is never the
      * thing that kills a turn that was going to finish.
      */
-    public int $timeout = 240;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     public function __construct(
         private readonly int $conversationId,

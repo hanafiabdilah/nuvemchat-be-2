@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Log;
@@ -24,7 +25,7 @@ class RunReservationConfirmedBranch implements ShouldQueue
 
     public int $tries = 20;
 
-    public int $timeout = 120;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     private const RETRY_SECONDS = 10;
 

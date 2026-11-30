@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Services\Flow\FlowExecutor;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 
@@ -26,7 +27,8 @@ class SendAiHoldingMessage implements ShouldQueue
 
     public int $tries = 1;
 
-    public int $timeout = 60;
+    /** One text at its slowest, with room around it. */
+    public int $timeout = ApiwaySendHttp::TIMEOUT + 45;
 
     public function __construct(
         public int $flowStateId,

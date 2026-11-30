@@ -8,6 +8,7 @@ use App\Events\BroadcastProgress;
 use App\Models\Broadcast;
 use App\Models\BroadcastRecipient;
 use App\Services\Broadcast\BroadcastSender;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Eloquent\Collection;
@@ -42,8 +43,8 @@ class RunBroadcastJob implements ShouldQueue
 
     public int $tries = 1;
 
-    /** Generous: one batch is ≤25 sends, each a network round trip. */
-    public int $timeout = 300;
+    /** Room for a whole batch; sendBatch() stops early when its sends are slow. */
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     public function __construct(public int $broadcastId)
     {
@@ -141,8 +142,18 @@ class RunBroadcastJob implements ShouldQueue
             RecipientStatus::Skipped->value => 0,
         ];
         $lastRecipient = null;
+        $startedAt = now();
 
         foreach ($batch as $index => $recipient) {
+            // A job killed mid-send loses track of the message it was sending,
+            // and the watchdog would hand it out again. So once the sends turn
+            // slow the rest goes back to the pool for the next batch.
+            if ($index > 0 && $startedAt->diffInSeconds(now()) >= ApiwaySendHttp::BATCH_SECONDS) {
+                $this->returnToPool($batch->slice($index));
+
+                break;
+            }
+
             // An evenly-spaced burst is itself the tell on an unofficial
             // WhatsApp client, so those channels wait a random beat between
             // sends. Blocking the worker is the intent, not a slip.
@@ -166,6 +177,14 @@ class RunBroadcastJob implements ShouldQueue
         ]);
 
         return $lastRecipient;
+    }
+
+    /** @param  Collection<int, BroadcastRecipient>  $recipients  Claimed by this batch and never tried. */
+    private function returnToPool(Collection $recipients): void
+    {
+        BroadcastRecipient::whereIn('id', $recipients->pluck('id'))
+            ->where('status', RecipientStatus::Sending)
+            ->update(['status' => RecipientStatus::Pending, 'updated_at' => now()]);
     }
 
     private function complete(Broadcast $broadcast): void

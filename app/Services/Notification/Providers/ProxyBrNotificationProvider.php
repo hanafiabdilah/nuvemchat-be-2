@@ -2,10 +2,11 @@
 
 namespace App\Services\Notification\Providers;
 
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use App\Services\Notification\Contracts\NotificationProvider;
 use App\Services\Notification\NotificationConfig;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use RuntimeException;
 
 /**
@@ -45,13 +46,9 @@ class ProxyBrNotificationProvider implements NotificationProvider
         $endpoint = NotificationConfig::proxybrBaseUrl()
             . '/v1/message/send-text?instanceId=' . NotificationConfig::proxybrInstanceId();
 
-        $response = Http::asJson()
+        $response = ApiwaySendHttp::request(NotificationConfig::proxybrToken(), (string) Str::uuid())
             ->acceptJson()
-            ->connectTimeout(10)
-            ->timeout(20)
-            ->withHeaders([
-                'Authorization' => 'Bearer ' . NotificationConfig::proxybrToken(),
-            ])->post($endpoint, [
+            ->post($endpoint, [
                 'phone' => $to,
                 'message' => $message,
             ]);

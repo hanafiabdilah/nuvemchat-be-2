@@ -10,6 +10,7 @@ use App\Models\Incident;
 use App\Models\IncidentDelivery;
 use App\Services\Incident\IncidentEvents;
 use App\Services\Incident\IncidentSender;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -37,7 +38,7 @@ class RunIncidentOutreach implements ShouldQueue
 
     public int $tries = 1;
 
-    public int $timeout = 300;
+    public int $timeout = ApiwaySendHttp::JOB_TIMEOUT;
 
     public function __construct(
         public int $incidentId,
@@ -94,7 +95,15 @@ class RunIncidentOutreach implements ShouldQueue
             ->limit($batchSize)
             ->get();
 
+        $startedAt = now();
+
         foreach ($batch as $index => $delivery) {
+            // Slow sends must not run into the job's timeout. What is left is
+            // still pending, so the next batch takes it.
+            if ($index > 0 && $startedAt->diffInSeconds(now()) >= ApiwaySendHttp::BATCH_SECONDS) {
+                break;
+            }
+
             if ($index > 0 && $connection->channel->broadcastNeedsSendJitter()) {
                 usleep(random_int(500_000, 2_500_000));
             }

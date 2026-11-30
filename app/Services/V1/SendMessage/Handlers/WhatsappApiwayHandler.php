@@ -4,14 +4,15 @@ namespace App\Services\V1\SendMessage\Handlers;
 
 use App\Enums\Connection\Channel;
 use App\Models\Connection;
+use App\Services\Message\Apiway\ApiwaySendHttp;
 use App\Services\Message\ApiwaySendResponse;
 use App\Services\Message\Handlers\WhatsappApiwayHandler as PanelHandler;
 use App\Services\V1\SendMessage\OutgoingMessage;
 use App\Services\V1\SendMessage\SendMessageHandlerInterface;
 use App\Services\V1\SendMessage\SentMessageRecorder;
 use Exception;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 class WhatsappApiwayHandler implements SendMessageHandlerInterface
 {
@@ -34,9 +35,7 @@ class WhatsappApiwayHandler implements SendMessageHandlerInterface
         try {
             $payload = ['phone' => $data['phone']] + $this->content($outgoing);
 
-            $response = Http::withHeaders([
-                'Authorization' => 'Bearer ' . $connection->credentials['token'],
-            ])->post($this->base() . '/v1/message/' . $endpoint . '?instanceId=' . $connection->credentials['instance_id'], $payload);
+            $response = ApiwaySendHttp::request($connection->credentials['token'], (string) Str::uuid())->post($this->base() . '/v1/message/' . $endpoint . '?instanceId=' . $connection->credentials['instance_id'], $payload);
 
             if (! ApiwaySendResponse::accepted($response)) {
                 Log::error('WhatsappApiwayHandler: Failed to send message', [
