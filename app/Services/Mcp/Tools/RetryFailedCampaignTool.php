@@ -28,6 +28,11 @@ class RetryFailedCampaignTool extends CampaignActionTool
         return 'retried';
     }
 
+    protected function sends(): bool
+    {
+        return true;
+    }
+
     protected function apply(Broadcast $campaign): Broadcast
     {
         return $this->broadcasts->retryFailed($campaign);

@@ -37,6 +37,12 @@ abstract class CampaignActionTool extends Tool
 
     abstract protected function apply(Broadcast $campaign): Broadcast;
 
+    /** Whether the action makes the campaign send. Stopping one does not. */
+    protected function sends(): bool
+    {
+        return false;
+    }
+
     public function inputSchema(): array
     {
         return [
@@ -73,6 +79,11 @@ abstract class CampaignActionTool extends Tool
     public function run(array $arguments, McpConnection $connection, User $user): ToolResult
     {
         $campaign = $this->findCampaign($arguments['campaign_id'] ?? 0, $user);
+
+        if ($this->sends() && ! $campaign->sendableBy($user)) {
+            throw new ToolException('This person has no access to the connection the campaign sends from, so they cannot make it send.');
+        }
+
         $before = $campaign->status->value;
 
         $this->transition(fn () => $this->apply($campaign));

@@ -14,6 +14,7 @@ use App\Models\Connection;
 use App\Models\Contact;
 use App\Models\Conversation;
 use App\Models\Tag;
+use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -38,13 +39,15 @@ class BroadcastService
      *
      * @param  array<int, int|string>  $contactIds
      * @param  array<int, array{address: string, name?: string|null}>  $manual
+     * @param  User  $author  who picked the contacts: only ones they can see
+     * @param  array<int, int>  $already  contacts already on this campaign, which may stay on it
      */
-    public function createRecipients(Broadcast $broadcast, Connection $connection, array $contactIds, array $manual): int
+    public function createRecipients(Broadcast $broadcast, Connection $connection, array $contactIds, array $manual, User $author, array $already = []): int
     {
         $addressType = $connection->channel->broadcastAddressType();
         $rows = [];
 
-        foreach ($this->contactsFor($connection, $contactIds) as $contact) {
+        foreach ($this->contactsFor($author, $contactIds, $already) as $contact) {
             $this->collect($rows, $addressType, $contact->external_id, $contact->name, $contact->id);
         }
 
@@ -151,18 +154,23 @@ class BroadcastService
 
     /**
      * @param  array<int, int|string>  $contactIds
+     * @param  array<int, int>  $already
      * @return Collection<int, Contact>
      */
-    private function contactsFor(Connection $connection, array $contactIds): Collection
+    private function contactsFor(User $author, array $contactIds, array $already): Collection
     {
         if ($contactIds === []) {
             return collect();
         }
 
-        return Contact::where('tenant_id', $connection->tenant_id)
-            ->whereIn('id', $contactIds)
+        return Contact::query()
+            ->where('contacts.tenant_id', $author->tenant_id)
+            ->where(fn ($q) => $q
+                ->whereIn('contacts.id', $already)
+                ->orWhere(fn ($visible) => $visible->visibleTo($author)))
+            ->whereIn('contacts.id', $contactIds)
             // A group is a chat, not a person, and an opted-out contact asked
-            // not to be here. Both are filtered rather than rejected: the
+            // not to be here. Those are filtered rather than rejected: the
             // dashboard lets you select all of a filter, and one stale row in
             // the selection should not fail the whole campaign.
             ->where('is_group', false)

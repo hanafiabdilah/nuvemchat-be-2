@@ -172,7 +172,7 @@ class MessageTemplateController extends Controller
                 ->whereHas('connection', fn ($q) => $q->where('channel', Channel::WhatsappOfficial))
                 ->findOrFail($data['conversation_id']);
         } else {
-            $connection = $this->resolveConnection($request);
+            $connection = $this->resolveSendingConnection($request);
             $phone = preg_replace('/\D+/', '', $data['phone_number']);
 
             if ($phone === '') {
@@ -248,6 +248,33 @@ class MessageTemplateController extends Controller
             ->unique(fn (Connection $connection) => $connection->credentials['business_account_id'] ?? 'connection:'.$connection->id)
             ->values()
             ->all();
+    }
+
+    /**
+     * The connection a template goes out from: one this person may open, since
+     * it is written from its number and opens a conversation there. The other
+     * actions here manage a WhatsApp Business Account's templates and message
+     * nobody, so they keep asking only about the workspace.
+     */
+    private function resolveSendingConnection(Request $request): Connection
+    {
+        $user = $request->user();
+
+        $connection = Connection::where('tenant_id', $user->tenant_id)
+            ->where('channel', Channel::WhatsappOfficial)
+            ->when(
+                $request->filled('connection_id'),
+                fn ($query) => $query->where('id', $request->input('connection_id')),
+                fn ($query) => $query->where('status', ConnectionStatus::Active),
+            )
+            ->when(! $user->canAccessAllConnections(), fn ($query) => $query->whereIn('id', $user->accessibleConnectionIds()))
+            ->first();
+
+        if (! $connection) {
+            abort(404, 'No WhatsApp Official connection found');
+        }
+
+        return $connection;
     }
 
     /**

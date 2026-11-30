@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\ContactResource;
 use App\Models\Connection;
 use App\Models\Contact;
+use App\Services\Access\ContactAccess;
 use App\Services\Contact\ContactService;
 use App\Services\Contact\ContactTags;
 use App\Services\Crm\CustomerFilter;
@@ -29,27 +30,33 @@ class ContactController extends Controller
         $addressType = $request->query('address_type');
         $optedOut = $request->query('opted_out');
         $tags = array_filter((array) $request->query('tags', []));
+        $connections = array_filter(array_map('intval', (array) $request->query('connection', [])));
+        $user = $request->user();
 
         // Group contacts represent group chats, not people — keep them out of
         // the contact book (and out of the new-conversation picker).
-        $contacts = Contact::where('tenant_id', $request->user()->tenant_id)
+        $contacts = Contact::query()
+            ->visibleTo($user)
             ->where('is_group', false)
             // Eager-loaded because ContactResource serializes tags and the
             // reservation marker on every row: without it a 50-contact page
             // is 100 extra queries.
-            ->with(['tags', 'openReservations.tenant'])
+            ->with(['tags', 'openReservations.tenant', 'connections' => ContactAccess::shownConnections($user)])
             ->when($search, function ($query, $search) {
                 // Grouped: without the closure the OR branches escape the
                 // tenant and is_group conditions and the search returns every
                 // workspace's contacts.
                 $query->where(function ($q) use ($search) {
-                    $q->where('name', 'like', "%{$search}%")
+                    $q->where('contacts.name', 'like', "%{$search}%")
                         ->orWhere('username', 'like', "%{$search}%")
                         ->orWhere('external_id', 'like', "%{$search}%");
                 });
             })
             ->when($channels, function ($query, $channels) {
                 $query->whereIn('channel', $channels);
+            })
+            ->when($connections, function ($query, $connections) use ($user) {
+                ContactAccess::onConnections($query, $user, $connections);
             })
             // Who has asked to be left out of campaigns. Nothing in the product
             // could list them before: the flag was writable in the edit form and
@@ -112,6 +119,13 @@ class ContactController extends Controller
             ->where('tenant_id', $request->user()->tenant_id)
             ->firstOrFail();
 
+        if (! $request->user()->canAccessConnection($connection)) {
+            return response()->json([
+                'message' => __('access.connection_forbidden', [], $request->user()->localeCode()),
+                'code' => 'connection_forbidden',
+            ], 403);
+        }
+
         try {
             $contactService = new ContactService;
             $contact = $contactService->addContact($connection, $validated);
@@ -153,9 +167,7 @@ class ContactController extends Controller
             $validated['language_source'] = $language === null ? null : FlowLocalization::SOURCE_MANUAL;
         }
 
-        $contact = Contact::where('id', $id)
-            ->where('tenant_id', $request->user()->tenant_id)
-            ->firstOrFail();
+        $contact = Contact::query()->visibleTo($request->user())->findOrFail($id);
 
         if (array_key_exists('name', $validated)) {
             $validated['name_locked'] = true;
@@ -193,9 +205,9 @@ class ContactController extends Controller
      * already resolved.
      *
      * There is no assignee gate either. Conversation tags are gated on being
-     * the agent handling it; a contact belongs to the workspace, not to
-     * whoever happens to be answering them today, and the contact book already
-     * lets anyone with `contacts.update` rename them.
+     * the agent handling it; a contact outlives whoever happens to be answering
+     * them today, so it is enough to be able to see them (ContactAccess), the
+     * same as renaming them.
      */
     public function syncTags(Request $request, $id, ContactTags $contactTags)
     {
@@ -204,9 +216,7 @@ class ContactController extends Controller
             'tags.*' => ['integer'],
         ]);
 
-        $contact = Contact::where('id', $id)
-            ->where('tenant_id', $request->user()->tenant_id)
-            ->firstOrFail();
+        $contact = Contact::query()->visibleTo($request->user())->findOrFail($id);
 
         $contactTags->sync($contact, $validated['tags']);
 

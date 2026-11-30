@@ -24,9 +24,14 @@ use Spatie\Permission\Models\Role;
  */
 class BroadcastFixtures
 {
-    /** A tenant owner holding every broadcast permission. */
+    /**
+     * A tenant owner holding every broadcast permission, who sees every contact
+     * of the workspace.
+     */
     public static function user(array $permissions = ['broadcasts.view', 'broadcasts.create', 'broadcasts.send', 'broadcasts.delete']): User
     {
+        $permissions[] = 'contacts.view-all';
+
         $user = User::factory()->create();
         $tenant = Tenant::create(['user_id' => $user->id]);
         $user->forceFill(['tenant_id' => $tenant->id])->save();
@@ -62,9 +67,10 @@ class BroadcastFixtures
         return $user->fresh();
     }
 
+    /** A connection `$user` may open — a campaign only goes out from one of those. */
     public static function connection(User $user, Channel $channel = Channel::WhatsappOfficial): Connection
     {
-        return Connection::create([
+        $connection = Connection::create([
             'tenant_id' => $user->tenant_id,
             'channel' => $channel,
             'name' => $channel->value . ' line',
@@ -79,6 +85,10 @@ class BroadcastFixtures
                 'bot_token' => 'tg-token',
             ],
         ]);
+
+        $user->connections()->syncWithoutDetaching([$connection->id]);
+
+        return $connection;
     }
 
     public static function contact(User $user, string $externalId, string $name, Channel $channel = Channel::WhatsappOfficial): Contact

@@ -199,11 +199,10 @@ class LeadService
             'description' => $lead->description,
         ], array_filter($input, fn ($value) => $value !== null)), creating: true);
 
-        $data['customer_id'] = $lead->customer_id;
-        unset($data['conversation_id'], $data['customer']);
+        unset($data['conversation_id'], $data['customer'], $data['customer_id']);
 
         return DB::transaction(function () use ($lead, $actor, $data) {
-            $deal = $this->deals->create($actor, $data, ['lead_id' => $lead->id, 'conversation_id' => $lead->conversation_id]);
+            $deal = $this->deals->create($actor, $data, ['lead_id' => $lead->id, 'conversation_id' => $lead->conversation_id], $lead->customer);
 
             $lead->forceFill([
                 'status' => LeadStatus::Converted,

@@ -75,7 +75,7 @@ class ListCampaignsTool extends Tool
         $page = max(1, (int) ($arguments['page'] ?? 1));
 
         $campaigns = Broadcast::with(['connection', 'creator'])
-            ->where('tenant_id', $user->tenant_id)
+            ->visibleTo($user)
             ->when($status, fn ($q, $s) => $q->where('status', $s))
             ->when($search !== '', fn ($q) => $q->where('name', 'like', '%'.addcslashes($search, '%_\\').'%'))
             ->orderByDesc('id')

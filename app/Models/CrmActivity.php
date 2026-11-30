@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\Access\ContactAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -47,9 +48,20 @@ class CrmActivity extends Model
         return $this->belongsTo(Customer::class);
     }
 
-    /** The entries this user may read: the whole workspace's. */
+    /**
+     * The entries this user may read: what they did themselves, what is about
+     * a customer, lead or deal they see (ContactAccess), and what is about a
+     * company.
+     */
     public function scopeVisibleTo(Builder $query, User $user): Builder
     {
-        return $query->where('crm_activities.tenant_id', $user->tenant_id);
+        return $query
+            ->where('crm_activities.tenant_id', $user->tenant_id)
+            ->when(! ContactAccess::seesAll($user), fn (Builder $q) => $q->where(function (Builder $w) use ($user) {
+                $w->where('crm_activities.user_id', $user->id)
+                    ->orWhereNull('crm_activities.customer_id')
+                    ->orWhere(fn (Builder $c) => ContactAccess::customerColumn($c, $user, 'crm_activities.customer_id'));
+                ContactAccess::ownSubject($w, $user, 'crm_activities');
+            }));
     }
 }

@@ -3,6 +3,7 @@
 namespace App\Http\Resources;
 
 use App\Models\Reservation;
+use App\Services\Access\ContactAccess;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -52,6 +53,11 @@ class ContactResource extends JsonResource
             // same `loadMissing` as `tags`: a broadcast that left it out would
             // wipe the badge the operator is watching for.
             'reservation' => $this->reservationMarker(),
+            // The contact book's column only: this resource also travels on
+            // channels every attendant shares, where the list cannot be cut to
+            // what each reader may see.
+            'connections' => $this->whenLoaded('connections', fn () => $this->connections
+                ->map(fn ($connection) => ContactAccess::presentConnection($connection))->values()),
         ];
     }
 

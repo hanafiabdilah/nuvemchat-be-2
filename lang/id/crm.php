@@ -144,6 +144,7 @@ return [
         'invalid_field' => 'Nilai untuk :field tidak sesuai dan dilewati.',
         'tags_need_contact' => 'Tag tidak dipasang: tag tersimpan di kontak kanal, dan pelanggan ini belum punya.',
         'matched_skipped' => 'Sudah menjadi pelanggan (:name); tidak diubah.',
+        'matched_no_access' => 'Sudah ada pelanggan dengan telepon atau e-mail ini, tetapi Anda tidak punya akses ke pelanggan tersebut; baris ini tidak diimpor.',
         'no_area_code' => 'Nomor :value tidak punya kode area (DDD), jadi tidak disimpan. Pilih kode areanya saat impor agar nomor ini ikut.',
         // Nama kolom buku kontak (.vcf atau CSV Google Contacts) yang dibaca sebagai spreadsheet.
         'columns' => [

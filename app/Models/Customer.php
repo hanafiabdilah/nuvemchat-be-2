@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\Crm\CustomerStatus;
+use App\Services\Access\ContactAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -87,14 +88,16 @@ class Customer extends Model
     }
 
     /**
-     * The customers this user may open: everyone in the workspace, like the
-     * contact book these pages replace. Their conversations are another
-     * matter — those always go through Conversation::visibleTo(), so an agent
-     * kept off a connection still cannot read its threads from here.
+     * The customers this user may open (ContactAccess). Their conversations
+     * are another matter — those always go through Conversation::visibleTo(),
+     * so being in charge of a customer does not open the threads they have on
+     * somebody else's connection.
      */
     public function scopeVisibleTo(Builder $query, User $user): Builder
     {
-        return $query->where('customers.tenant_id', $user->tenant_id);
+        return $query
+            ->where('customers.tenant_id', $user->tenant_id)
+            ->when(! ContactAccess::seesAll($user), fn (Builder $q) => ContactAccess::customers($q, $user));
     }
 
     public function isVisibleTo(User $user): bool

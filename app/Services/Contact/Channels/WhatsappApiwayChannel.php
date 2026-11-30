@@ -42,6 +42,14 @@ class WhatsappApiwayChannel implements ContactChannelInterface
             ->where('channel', $connection->channel)
             ->first();
 
+        // Already here, but through another connection: the same person, now
+        // one of this connection's contacts too (ContactService links them).
+        // Refusing would leave an attendant who cannot see that contact with
+        // no way to write to a number from their own connection.
+        if ($existingContact && ! $existingContact->connections()->whereKey($connection->id)->exists()) {
+            return $existingContact;
+        }
+
         if ($existingContact) {
             throw ValidationException::withMessages([
                 'phone_number' => 'This contact already exists in your account.',

@@ -19,10 +19,11 @@ use Illuminate\Support\Facades\Auth;
  */
 class GroupController extends Controller
 {
-    /** The removed-groups list itself: every group flagged for this tenant. */
+    /** The removed-groups list itself: every flagged group this person may see. */
     public function removed(): JsonResponse
     {
-        $groups = Contact::where('tenant_id', Auth::user()->tenant_id)
+        $groups = Contact::query()
+            ->visibleTo(Auth::user())
             ->with('tags')
             ->where('is_group', true)
             ->whereNotNull('group_removed_at')
@@ -92,10 +93,11 @@ class GroupController extends Controller
         ]);
     }
 
-    /** Tenant-scoped, and only ever a group — never a person's contact row. */
+    /** One this person may see, and only ever a group — never a person's contact row. */
     private function findGroup(int $id): Contact
     {
-        return Contact::where('tenant_id', Auth::user()->tenant_id)
+        return Contact::query()
+            ->visibleTo(Auth::user())
             ->where('is_group', true)
             ->findOrFail($id);
     }

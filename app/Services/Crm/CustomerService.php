@@ -11,6 +11,7 @@ use App\Models\Customer;
 use App\Models\CustomerRelationship;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Access\ContactAccess;
 use App\Services\Contact\ContactTags;
 use App\Support\PhoneVariants;
 use Illuminate\Support\Collection;
@@ -114,9 +115,17 @@ class CustomerService
         return strlen($digits) <= 11 ? $callingCode.$digits : $digits;
     }
 
-    /** @param  array<string, mixed>  $data  validated */
+    /**
+     * Somebody who does not see every contact is put in charge of the customer
+     * they create when they name nobody. With no connection yet and nobody in
+     * charge, the customer would vanish from their screen as it was saved.
+     *
+     * @param  array<string, mixed>  $data  validated
+     */
     public function create(User $actor, array $data): Customer
     {
+        $data['owner_user_id'] ??= ContactAccess::seesAll($actor) ? null : $actor->id;
+
         $customer = DB::transaction(function () use ($actor, $data) {
             $customer = Customer::create([
                 'tenant_id' => $actor->tenant_id,
@@ -125,7 +134,7 @@ class CustomerService
                 'phone' => $data['phone'] ?? null,
                 'job_title' => $data['job_title'] ?? null,
                 'company_id' => $data['company_id'] ?? null,
-                'owner_user_id' => $data['owner_user_id'] ?? null,
+                'owner_user_id' => $data['owner_user_id'],
                 'status' => $data['status'] ?? CustomerStatus::New->value,
                 'source' => $data['source'] ?? 'manual',
                 'custom_fields' => CustomFields::apply($actor->tenant_id, 'customer', [], $data['custom_fields'] ?? []) ?: null,

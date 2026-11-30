@@ -390,7 +390,7 @@ test('turning the switch on needs the AI key, and turning it off never does', fu
 test('an agent can set or clear a contact language', function () {
     [$tenant] = localizationFlow(withKey: false);
     $contact = Contact::create(['tenant_id' => $tenant->id, 'channel' => 'whatsapp_official', 'external_id' => '5511911112222', 'name' => 'Ana']);
-    Sanctum::actingAs(Fx::user($tenant, ['contacts.update']));
+    Sanctum::actingAs(Fx::user($tenant, ['contacts.update', 'contacts.view-all']));
 
     $this->putJson("/api/contacts/{$contact->id}", ['language' => 'ES'])
         ->assertOk()

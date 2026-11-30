@@ -20,6 +20,9 @@ class RoleAndPermissionSeeder extends Seeder
         $permissions = [
             // Contacts
             'contacts.update',
+            // Every contact and CRM record of the workspace, not only those of
+            // your own connections and the customers you are in charge of.
+            'contacts.view-all',
 
             // CRM: the customer above the channel contacts, and companies.
             // `merge` folds two customers into one and `delete` removes one —

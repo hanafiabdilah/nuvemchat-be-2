@@ -8,6 +8,7 @@ use App\Http\Resources\Crm\CrmPresenter;
 use App\Models\CrmActivity;
 use App\Services\Crm\ActivityService;
 use App\Services\Crm\CrmSubjects;
+use App\Services\Crm\CrmTimeline;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -59,6 +60,8 @@ class ActivityController extends Controller
             ->orderByDesc('occurred_at')
             ->orderByDesc('id')
             ->paginate($data['per_page'] ?? 50);
+
+        CrmTimeline::hideUnseenPeople($page->items(), $user);
 
         return response()->json([
             'data' => collect($page->items())->map(fn (CrmActivity $activity) => $this->shape($activity))->values(),

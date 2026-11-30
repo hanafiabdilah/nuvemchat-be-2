@@ -8,6 +8,7 @@ use App\Enums\Crm\LeadStatus;
 use App\Models\CrmSegment;
 use App\Models\Customer;
 use App\Models\User;
+use App\Services\Access\ContactAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -19,7 +20,7 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
  * customers in this segment" is the same set wherever it is asked for.
  *
  * Two inputs. List filters are the list page's quick filters (search,
- * status, channel, tags, owner, company, a segment). Segment rules are a
+ * status, channel, connection, tags, owner, company, a segment). Segment rules are a
  * richer rule set ({field, operator, value}, matched all or any) saved as a
  * segment. Both always start from what the reader may see
  * (Customer::visibleTo).
@@ -59,6 +60,8 @@ final class CustomerFilter
             'status.*' => [Rule::in(CustomerStatus::values())],
             'channel' => ['nullable', 'array'],
             'channel.*' => ['string', 'max:40'],
+            'connection' => ['nullable', 'array'],
+            'connection.*' => ['integer'],
             'tags' => ['nullable', 'array'],
             'tags.*' => ['integer'],
             'owner' => ['nullable', 'string', 'max:20'],
@@ -93,6 +96,10 @@ final class CustomerFilter
             })
             ->when($filters['status'] ?? null, fn (Builder $q, array $status) => $q->whereIn('customers.status', $status))
             ->when($filters['channel'] ?? null, fn (Builder $q, array $channels) => $q->whereHas('contacts', fn (Builder $c) => $c->whereIn('channel', $channels)))
+            ->when($filters['connection'] ?? null, fn (Builder $q, array $connections) => $q->whereHas(
+                'contacts',
+                fn (Builder $c) => ContactAccess::onConnections($c, $viewer, array_map('intval', $connections)),
+            ))
             ->when($filters['tags'] ?? null, fn (Builder $q, array $tags) => $q->whereHas('contacts.tags', fn (Builder $t) => $t->whereIn('tags.id', $tags)))
             ->when($filters['company_id'] ?? null, fn (Builder $q, int $company) => $q->where('customers.company_id', $company))
             ->when($filters['owner'] ?? null, function (Builder $q, string $owner) use ($viewer) {

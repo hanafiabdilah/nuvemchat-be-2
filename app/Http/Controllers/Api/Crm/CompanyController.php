@@ -9,6 +9,7 @@ use App\Models\Company;
 use App\Models\CrmActivity;
 use App\Models\Customer;
 use App\Models\User;
+use App\Services\Access\ContactAccess;
 use App\Services\Crm\CrmTimeline;
 use App\Services\Crm\CustomFields;
 use Illuminate\Database\Eloquent\Builder;
@@ -66,7 +67,12 @@ class CompanyController extends Controller
         $customers = Customer::query()
             ->visibleTo($user)
             ->where('company_id', $company->id)
-            ->with(['contacts:id,customer_id,channel,photo_profile', 'contacts.tags', 'owner:id,name,avatar_path'])
+            ->with([
+                'contacts:id,customer_id,channel,photo_profile',
+                'contacts.tags',
+                'contacts.connections' => ContactAccess::shownConnections($user),
+                'owner:id,name,avatar_path',
+            ])
             ->withMax('conversations as last_interaction_at', 'last_message_at')
             ->orderBy('name')
             ->limit(200)

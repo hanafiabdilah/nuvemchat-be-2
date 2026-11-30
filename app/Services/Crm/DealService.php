@@ -60,11 +60,14 @@ class DealService
     /**
      * @param  array<string, mixed>  $data  validated
      * @param  array<string, mixed>  $extra  set by callers, not by requests (lead_id)
+     * @param  Customer|null  $customer  already settled by the caller: a lead
+     *                                   being converted keeps its customer, even one the person converting
+     *                                   it sees only through that lead
      */
-    public function create(User $actor, array $data, array $extra = []): Deal
+    public function create(User $actor, array $data, array $extra = [], ?Customer $customer = null): Deal
     {
         $conversation = CrmSubjects::conversation($actor, $data['conversation_id'] ?? null);
-        $customer = $this->customerFor($actor, $data, $conversation);
+        $customer ??= $this->customerFor($actor, $data, $conversation);
 
         $pipeline = isset($data['pipeline_id'])
             ? CrmPipeline::query()->where('tenant_id', $actor->tenant_id)->findOrFail($data['pipeline_id'])

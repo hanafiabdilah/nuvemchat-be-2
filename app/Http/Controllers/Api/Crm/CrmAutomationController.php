@@ -10,6 +10,7 @@ use App\Models\CrmAutomationRun;
 use App\Models\CrmPipeline;
 use App\Models\Flow;
 use App\Models\User;
+use App\Services\Access\ContactAccess;
 use App\Services\Crm\Automation\AutomationDefinition;
 use App\Services\Crm\CrmPipelines;
 use Illuminate\Http\Request;
@@ -162,6 +163,10 @@ class CrmAutomationController extends Controller
         $runs = CrmAutomationRun::query()
             ->where('tenant_id', $tenantId)
             ->when($id, fn ($q) => $q->where('automation_id', $id))
+            // A run names the record it acted on.
+            ->when(! ContactAccess::seesAll($request->user()), fn ($q) => $q->where(fn ($w) => $w
+                ->whereNull('customer_id')
+                ->orWhere(fn ($c) => ContactAccess::customerColumn($c, $request->user(), 'crm_automation_runs.customer_id'))))
             ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
             ->with('automation:id,name')
             ->orderByDesc('id')

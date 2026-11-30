@@ -280,10 +280,8 @@ class ConversationController extends Controller
             'message' => 'required|string|max:5000',
         ]);
 
-        // Verify contact belongs to the same tenant
-        $contact = Contact::where('id', $validated['contact_id'])
-            ->where('tenant_id', Auth::user()->tenant_id)
-            ->firstOrFail();
+        // A contact this person may see (tenant included).
+        $contact = Contact::query()->visibleTo(Auth::user())->findOrFail($validated['contact_id']);
 
         // Verify connection belongs to the same tenant
         $connection = Connection::where('id', $validated['connection_id'])

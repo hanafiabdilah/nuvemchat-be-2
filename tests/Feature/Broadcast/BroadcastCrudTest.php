@@ -245,6 +245,7 @@ test('scheduling on update needs broadcasts.send too', function () {
     $sender = BroadcastFixtures::user();
     $drafter = BroadcastFixtures::coworker($sender, ['broadcasts.view', 'broadcasts.create']);
     $connection = BroadcastFixtures::connection($sender);
+    $drafter->connections()->attach($connection->id);
     $contact = BroadcastFixtures::contact($sender, '5511999990001', 'Ana');
 
     $id = $this->actingAs($sender)

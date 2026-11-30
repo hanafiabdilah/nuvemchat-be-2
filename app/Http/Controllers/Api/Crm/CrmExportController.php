@@ -125,7 +125,7 @@ class CrmExportController extends Controller
             ->where('tenant_id', $user->tenant_id)
             ->when($data['ids'] ?? null, fn (Builder $q, array $ids) => $q->whereIn('id', $ids))
             ->with('owner:id,name')
-            ->withCount('customers')
+            ->withCount(['customers' => fn (Builder $q) => $q->visibleTo($user)])
             ->orderBy('id')
             ->chunk(300, function ($companies) use ($out, $timezone) {
                 foreach ($companies as $company) {

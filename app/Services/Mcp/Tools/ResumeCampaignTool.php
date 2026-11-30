@@ -27,6 +27,11 @@ class ResumeCampaignTool extends CampaignActionTool
         return 'resumed';
     }
 
+    protected function sends(): bool
+    {
+        return true;
+    }
+
     protected function apply(Broadcast $campaign): Broadcast
     {
         return $this->broadcasts->resume($campaign);

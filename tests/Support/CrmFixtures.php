@@ -65,9 +65,18 @@ class CrmFixtures
         'customers.delete',
     ];
 
-    /** A workspace and a member holding these permissions (no role named owner). */
-    public static function user(array $permissions = self::ALL, ?Tenant $tenant = null, string $name = 'Ana'): User
+    /**
+     * A workspace and a member holding these permissions (no role named owner).
+     *
+     * They see every contact unless `$seesAll` is false, as everyone who was
+     * there before contacts could be limited to one's own connections does.
+     */
+    public static function user(array $permissions = self::ALL, ?Tenant $tenant = null, string $name = 'Ana', bool $seesAll = true): User
     {
+        if ($seesAll) {
+            $permissions[] = 'contacts.view-all';
+        }
+
         $user = User::factory()->create(['name' => $name]);
         $tenant ??= Tenant::create(['user_id' => $user->id]);
         $user->forceFill(['tenant_id' => $tenant->id])->save();

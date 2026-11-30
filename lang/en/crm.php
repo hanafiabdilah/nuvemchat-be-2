@@ -144,6 +144,7 @@ return [
         'invalid_field' => 'The value for :field did not fit the field and was left out.',
         'tags_need_contact' => 'Tags were not applied: they live on a channel contact, and this customer has none yet.',
         'matched_skipped' => 'Already a customer (:name); left unchanged.',
+        'matched_no_access' => 'There is already a customer with this phone or e-mail, but you do not have access to them; the row was not imported.',
         'no_area_code' => 'The number :value has no area code (DDD), so it was not saved. Choose the area code in the import to keep it.',
         // Column names of an address book (a .vcf or a Google Contacts CSV) read as a spreadsheet.
         'columns' => [

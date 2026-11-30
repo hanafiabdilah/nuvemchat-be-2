@@ -311,7 +311,14 @@ final class CustomerImport
             }
         }
 
-        $existing = $this->match($actor->tenant_id, $fields['phone'] ?? null, $fields['email'] ?? null);
+        $existing = $this->match($actor, $fields['phone'] ?? null, $fields['email'] ?? null);
+
+        // Somebody else's customer: not filled in, not overwritten, and not
+        // named. A second record for the same person would only be found as a
+        // duplicate later, so the row is left out and the report says why.
+        if ($existing && ! $existing->isVisibleTo($actor)) {
+            return ['skipped', [__('crm.import.matched_no_access')]];
+        }
 
         if (! $existing) {
             $customer = $this->customers->create($actor, [
@@ -360,14 +367,18 @@ final class CustomerImport
         return ['updated', $notes];
     }
 
-    private function match(int $tenantId, ?string $phone, ?string $email): ?Customer
+    /**
+     * The customer with this phone or e-mail: one the importer sees, else any
+     * in the workspace.
+     */
+    private function match(User $actor, ?string $phone, ?string $email): ?Customer
     {
         if (! $phone && ! $email) {
             return null;
         }
 
-        return Customer::query()
-            ->where('tenant_id', $tenantId)
+        $matches = Customer::query()
+            ->where('customers.tenant_id', $actor->tenant_id)
             ->where(function ($q) use ($phone, $email) {
                 if ($phone) {
                     $q->orWhereIn('phone', PhoneVariants::of($phone));
@@ -377,8 +388,9 @@ final class CustomerImport
                     $q->orWhere('email', $email);
                 }
             })
-            ->orderBy('id')
-            ->first();
+            ->orderBy('id');
+
+        return (clone $matches)->visibleTo($actor)->first() ?? $matches->first();
     }
 
     private function company(User $actor, string $name, array &$context): int

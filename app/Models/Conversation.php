@@ -6,6 +6,7 @@ use App\Enums\Connection\Channel;
 use App\Enums\Conversation\Status;
 use App\Enums\Conversation\Type;
 use App\Enums\Message\MessageType;
+use App\Services\Contact\ContactConnections;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 
@@ -43,6 +44,26 @@ class Conversation extends Model
     protected $attributes = [
         'type' => Type::Private->value,
     ];
+
+    /**
+     * A conversation makes its contact one of that connection's — including a
+     * contact another connection created first, which is where the same person
+     * writing to a second number becomes visible to whoever answers it.
+     *
+     * Here rather than on a model event, which `saveQuietly()` and a faked
+     * dispatcher both skip: who may see a contact must not depend on either.
+     */
+    public function save(array $options = []): bool
+    {
+        $creating = ! $this->exists;
+        $saved = parent::save($options);
+
+        if ($saved && ($creating || $this->wasChanged('contact_id'))) {
+            ContactConnections::link((int) $this->contact_id, (int) $this->connection_id);
+        }
+
+        return $saved;
+    }
 
     public function isGroup(): bool
     {

@@ -3,19 +3,24 @@
 namespace App\Models\Concerns;
 
 use App\Models\User;
+use App\Services\Access\ContactAccess;
 use Illuminate\Database\Eloquent\Builder;
 
 /**
- * Who may see a lead or a deal: everyone in its workspace — the same reach as
- * the customer it is about. A scope rather than a bare tenant check so every
- * read path keeps asking the one question, and narrowing it later stays one
- * change.
+ * Who may see a lead or a deal: whoever may see the customer it is about
+ * (ContactAccess), and the person in charge of it.
  */
 trait VisibleThroughCustomer
 {
     public function scopeVisibleTo(Builder $query, User $user): Builder
     {
-        return $query->where($this->getTable().'.tenant_id', $user->tenant_id);
+        $table = $this->getTable();
+
+        return $query
+            ->where($table.'.tenant_id', $user->tenant_id)
+            ->when(! ContactAccess::seesAll($user), fn (Builder $q) => $q->where(fn (Builder $w) => $w
+                ->where($table.'.owner_user_id', $user->id)
+                ->orWhere(fn (Builder $c) => ContactAccess::customerColumn($c, $user, $table.'.customer_id'))));
     }
 
     public function isVisibleTo(User $user): bool

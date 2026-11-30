@@ -29,7 +29,7 @@ beforeEach(function () {
 
     $this->user = BroadcastFixtures::user();
     $this->line = BroadcastFixtures::connection($this->user);
-    $this->user->connections()->attach($this->line->id);
+    $this->user->connections()->syncWithoutDetaching([$this->line->id]);
 
     /** An open thread (window open) assigned to the sender unless told otherwise. */
     $this->thread = function (string $number, string $name, array $attributes = [], ?Connection $connection = null, ?int $sentAt = null): Conversation {
@@ -168,7 +168,7 @@ test('a selection across two lines becomes one delivery per line', function () {
     $this->line->forceFill(['name' => 'Suporte'])->save();
     $sales = BroadcastFixtures::connection($this->user, Channel::WhatsappOfficial);
     $sales->forceFill(['name' => 'Vendas'])->save();
-    $this->user->connections()->attach($sales->id);
+    $this->user->connections()->syncWithoutDetaching([$sales->id]);
 
     $ana = ($this->thread)('5511999990001', 'Ana Souza');
     $bruno = ($this->thread)('5511999990002', 'Bruno Lima', [], $sales);
@@ -249,7 +249,7 @@ test('each line sends at the pace chosen for it, and a line left out keeps its c
     $this->line->forceFill(['name' => 'Suporte'])->save();
     $sales = BroadcastFixtures::connection($this->user, Channel::WhatsappOfficial);
     $sales->forceFill(['name' => 'Vendas'])->save();
-    $this->user->connections()->attach($sales->id);
+    $this->user->connections()->syncWithoutDetaching([$sales->id]);
 
     $ana = ($this->thread)('5511999990001', 'Ana Souza');
     $bruno = ($this->thread)('5511999990002', 'Bruno Lima', [], $sales);
@@ -269,7 +269,7 @@ test('each line sends at the pace chosen for it, and a line left out keeps its c
 
 test('a pace above the channel ceiling is refused before anything is sent', function () {
     $apiway = BroadcastFixtures::connection($this->user, Channel::WhatsappApiway);
-    $this->user->connections()->attach($apiway->id);
+    $this->user->connections()->syncWithoutDetaching([$apiway->id]);
     $ana = ($this->thread)('5511999990001', 'Ana Souza', [], $apiway);
 
     $this->actingAs($this->user)->postJson('/api/broadcasts/conversations', [

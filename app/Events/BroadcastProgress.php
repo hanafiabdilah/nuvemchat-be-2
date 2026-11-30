@@ -18,6 +18,9 @@ use Illuminate\Queue\SerializesModels;
  * finished) always emit, so the dashboard never sits on a stale status waiting
  * for the next batch.
  *
+ * Numbers only, never a recipient: it travels to the whole workspace, and who
+ * a campaign writes to is for those who may see it (Broadcast::visibleTo).
+ *
  * Note this class is about *campaign* progress and has nothing to do with
  * Laravel's broadcasting subsystem beyond travelling on it.
  */
@@ -27,8 +30,6 @@ class BroadcastProgress implements ShouldBroadcast
 
     public function __construct(
         public Broadcast $broadcast,
-        /** Who the last send in this batch went to, for a live "sending to…" line. */
-        public ?string $lastRecipient = null,
     ) {}
 
     /**
@@ -64,7 +65,6 @@ class BroadcastProgress implements ShouldBroadcast
             // row in the same transaction as the counters, so subtracting is
             // both cheaper and more consistent than a second query.
             'pending' => max(0, $total - $sent - $failed - $skipped),
-            'last_recipient' => $this->lastRecipient,
             'started_at' => $this->broadcast->started_at?->toIso8601String(),
             'finished_at' => $this->broadcast->finished_at?->toIso8601String(),
             'error' => $this->broadcast->error,

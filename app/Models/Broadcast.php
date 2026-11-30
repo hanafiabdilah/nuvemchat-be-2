@@ -6,6 +6,8 @@ use App\Enums\Broadcast\ContentType;
 use App\Enums\Broadcast\RecipientStatus;
 use App\Enums\Broadcast\Source;
 use App\Enums\Broadcast\Status;
+use App\Services\Access\ContactAccess;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 
 /**
@@ -88,6 +90,34 @@ class Broadcast extends Model
     public function recipients()
     {
         return $this->hasMany(BroadcastRecipient::class);
+    }
+
+    /**
+     * The campaigns this user may see. A campaign is a list of people, so
+     * somebody who does not see every contact sees the ones sent from their
+     * connections and the ones they created.
+     *
+     * Seeing one, and pausing or cancelling it, is this scope. Sending from it
+     * is sendableBy().
+     */
+    public function scopeVisibleTo(Builder $query, User $user): Builder
+    {
+        return $query
+            ->where('broadcasts.tenant_id', $user->tenant_id)
+            ->when(! ContactAccess::seesAll($user), fn (Builder $q) => $q->where(fn (Builder $w) => $w
+                ->where('broadcasts.created_by', $user->id)
+                ->orWhereIn('broadcasts.connection_id', $user->accessibleConnectionIds())));
+    }
+
+    /**
+     * Whether this user may make it send. It goes out as that connection, so
+     * it takes access to the connection, like writing from it in the inbox —
+     * seeing every contact is not enough.
+     */
+    public function sendableBy(User $user): bool
+    {
+        return (int) $this->tenant_id === (int) $user->tenant_id
+            && $user->canAccessConnection((int) $this->connection_id);
     }
 
     /**

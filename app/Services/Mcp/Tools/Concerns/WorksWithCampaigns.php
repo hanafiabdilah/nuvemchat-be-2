@@ -13,16 +13,15 @@ use Illuminate\Validation\ValidationException;
  * The parts every campaign tool needs: find one, and describe it in a shape a
  * model can read without knowing how BroadcastResource nests things.
  *
- * Scoping mirrors BroadcastController::findForTenant(): a campaign carries its
- * tenant, and that is the whole gate — campaigns are a workspace concern, not
- * a per-connection one, and the dashboard lists them the same way.
+ * Scoping mirrors BroadcastController: Broadcast::visibleTo() for reading one,
+ * sendableBy() for anything that makes it send.
  */
 trait WorksWithCampaigns
 {
     protected function findCampaign(mixed $id, User $user): Broadcast
     {
         $campaign = Broadcast::with(['connection', 'creator'])
-            ->where('tenant_id', $user->tenant_id)
+            ->visibleTo($user)
             ->find((int) $id);
 
         if (! $campaign) {

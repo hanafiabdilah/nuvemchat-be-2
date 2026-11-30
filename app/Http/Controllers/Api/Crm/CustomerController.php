@@ -11,6 +11,8 @@ use App\Models\CrmActivity;
 use App\Models\Customer;
 use App\Models\CustomerRelationship;
 use App\Models\User;
+use App\Services\Access\ContactAccess;
+use App\Services\Crm\CrmTimeline;
 use App\Services\Crm\CustomerFilter;
 use App\Services\Crm\CustomerResolver;
 use App\Services\Crm\CustomerService;
@@ -60,10 +62,18 @@ class CustomerController extends Controller
     public function show(Request $request, string $id)
     {
         $customer = $this->visible($request, $id);
-        $customer->load(['contacts.tags', 'company', 'owner', 'relationships.related']);
+        $user = $request->user();
+        $customer->load([
+            'contacts.tags',
+            'contacts.connections' => ContactAccess::shownConnections($user),
+            'company',
+            'owner',
+            // A relationship is a name: only the people this viewer sees.
+            'relationships' => fn ($query) => $query->whereHas('related', fn (Builder $related) => $related->visibleTo($user)),
+            'relationships.related',
+        ]);
         $customer->loadMax('conversations as last_interaction_at', 'last_message_at');
 
-        $user = $request->user();
         $contactIds = $customer->contacts->pluck('id');
 
         // Per identity: how many of its conversations this viewer can open,
@@ -89,6 +99,7 @@ class CustomerController extends Controller
                     'photo_profile_url' => $contact->photo_profile_url,
                     'broadcast_opted_out' => $contact->broadcast_opted_out_at !== null,
                     'tags' => TagResource::collection($contact->tags),
+                    'connections' => $contact->connections->map(fn ($connection) => ContactAccess::presentConnection($connection))->values(),
                     'conversations_count' => $mine->count(),
                     'latest_conversation_id' => $mine->first()?->id,
                 ];
@@ -156,7 +167,7 @@ class CustomerController extends Controller
         $customer = $this->visible($request, $id);
 
         $data = $request->validate(['contact_id' => ['required', 'integer']]);
-        $contact = Contact::where('tenant_id', $customer->tenant_id)->findOrFail($data['contact_id']);
+        $contact = Contact::query()->visibleTo($request->user())->findOrFail($data['contact_id']);
 
         $this->customers->linkContact($customer, $contact, $request->user());
 
@@ -273,6 +284,7 @@ class CustomerController extends Controller
             ->orderByDesc('id')
             ->limit($limit)
             ->get()
+            ->tap(fn ($entries) => CrmTimeline::hideUnseenPeople($entries, $user))
             ->map(fn (CrmActivity $activity) => [
                 'id' => 'a-'.$activity->id,
                 'type' => $activity->type,
@@ -342,7 +354,7 @@ class CustomerController extends Controller
     public function removeRelationship(Request $request, string $id, string $relatedId)
     {
         $customer = $this->visible($request, $id);
-        $related = Customer::where('tenant_id', $customer->tenant_id)->findOrFail($relatedId);
+        $related = $this->visible($request, $relatedId);
 
         $this->customers->removeRelationship($customer, $related, $request->user());
 
@@ -416,7 +428,13 @@ class CustomerController extends Controller
     {
         return Customer::query()
             ->visibleTo($user)
-            ->with(['contacts:id,customer_id,channel,photo_profile', 'contacts.tags', 'company:id,name', 'owner:id,name,avatar_path'])
+            ->with([
+                'contacts:id,customer_id,channel,photo_profile',
+                'contacts.tags',
+                'contacts.connections' => ContactAccess::shownConnections($user),
+                'company:id,name',
+                'owner:id,name,avatar_path',
+            ])
             ->withMax('conversations as last_interaction_at', 'last_message_at');
     }
 

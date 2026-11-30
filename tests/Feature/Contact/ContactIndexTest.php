@@ -16,6 +16,8 @@ function contactBookUser(): User
 
     $user->forceFill(['tenant_id' => $tenant->id])->save();
     $user->setRelation('tenant', $tenant);
+    // Reads the whole book; narrowing it is ContactAccessTest's subject.
+    $user->givePermissionTo('contacts.view-all');
 
     Sanctum::actingAs($user);
 

@@ -5,7 +5,10 @@ namespace App\Models;
 use App\Enums\Connection\Channel;
 use App\Enums\Reservation\ReservationStatus;
 use App\Events\ContactCreated;
+use App\Services\Access\ContactAccess;
+use App\Services\Contact\ContactConnections;
 use App\Services\Media\MediaStorage;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 
 class Contact extends Model
@@ -48,6 +51,8 @@ class Contact extends Model
             'username' => $username,
             'channel' => $connection->channel,
         ]);
+
+        ContactConnections::link($contact, $connection);
 
         if (!$contact->wasRecentlyCreated && $updateProfile) {
             $updates = [];
@@ -92,6 +97,23 @@ class Contact extends Model
     public function conversations()
     {
         return $this->hasMany(Conversation::class);
+    }
+
+    /**
+     * The connections this contact belongs to — what decides who may see them.
+     * Written by ContactConnections only.
+     */
+    public function connections()
+    {
+        return $this->belongsToMany(Connection::class, 'contact_connections');
+    }
+
+    /** The contacts this user may see, in their workspace (ContactAccess). */
+    public function scopeVisibleTo(Builder $query, User $user): Builder
+    {
+        return $query
+            ->where('contacts.tenant_id', $user->tenant_id)
+            ->when(! ContactAccess::seesAll($user), fn (Builder $q) => ContactAccess::contacts($q, $user));
     }
 
     /**

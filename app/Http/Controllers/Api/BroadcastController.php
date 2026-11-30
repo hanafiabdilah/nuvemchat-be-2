@@ -15,6 +15,7 @@ use App\Models\Broadcast;
 use App\Models\Connection;
 use App\Models\Conversation;
 use App\Services\Broadcast\BroadcastService;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -45,7 +46,7 @@ class BroadcastController extends Controller
     public function index(Request $request)
     {
         $campaigns = Broadcast::with(['connection', 'creator', 'tag'])
-            ->where('tenant_id', $request->user()->tenant_id)
+            ->visibleTo($request->user())
             ->when($request->filled('status'), fn ($query) => $query->where('status', $request->string('status')))
             ->when($request->filled('connection_id'), fn ($query) => $query->where('connection_id', $request->integer('connection_id')))
             ->when($request->filled('search'), fn ($query) => $query->where('name', 'like', '%'.$request->string('search').'%'))
@@ -112,6 +113,7 @@ class BroadcastController extends Controller
                 $connection,
                 $data['contact_ids'] ?? [],
                 $data['manual_recipients'] ?? [],
+                $request->user(),
             );
 
             return $broadcast;
@@ -268,7 +270,7 @@ class BroadcastController extends Controller
      */
     public function update(Request $request, int $id)
     {
-        $broadcast = $this->findForTenant($request, $id);
+        $broadcast = $this->findSendable($request, $id);
 
         if (! $broadcast->status->isEditable()) {
             throw ValidationException::withMessages([
@@ -282,7 +284,7 @@ class BroadcastController extends Controller
         $this->assertChannelAccepts($connection, ContentType::from($data['content_type']), $data['rate_per_minute'] ?? null);
         $this->assertCanDecideToSend($request, $data);
 
-        DB::transaction(function () use ($broadcast, $connection, $data) {
+        DB::transaction(function () use ($request, $broadcast, $connection, $data) {
             $broadcast->update([
                 'connection_id' => $connection->id,
                 'name' => $data['name'],
@@ -292,6 +294,11 @@ class BroadcastController extends Controller
                 'rate_per_minute' => $data['rate_per_minute'] ?? $connection->channel->broadcastDefaultRatePerMinute(),
             ]);
 
+            // Whoever edits sees who is already on the list, so those stay
+            // pickable — even a contact only its author could have added.
+            // Otherwise fixing a typo would quietly shorten the list.
+            $already = $broadcast->recipients()->whereNotNull('contact_id')->pluck('contact_id')->all();
+
             $broadcast->recipients()->delete();
 
             $this->broadcasts->createRecipients(
@@ -299,6 +306,8 @@ class BroadcastController extends Controller
                 $connection,
                 $data['contact_ids'] ?? [],
                 $data['manual_recipients'] ?? [],
+                $request->user(),
+                $already,
             );
         });
 
@@ -329,7 +338,7 @@ class BroadcastController extends Controller
     public function start(Request $request, int $id)
     {
         return new BroadcastResource(
-            $this->broadcasts->start($this->findForTenant($request, $id))->fresh(['connection', 'creator', 'tag'])
+            $this->broadcasts->start($this->findSendable($request, $id))->fresh(['connection', 'creator', 'tag'])
         );
     }
 
@@ -343,7 +352,7 @@ class BroadcastController extends Controller
     public function resume(Request $request, int $id)
     {
         return new BroadcastResource(
-            $this->broadcasts->resume($this->findForTenant($request, $id))->fresh(['connection', 'creator', 'tag'])
+            $this->broadcasts->resume($this->findSendable($request, $id))->fresh(['connection', 'creator', 'tag'])
         );
     }
 
@@ -357,7 +366,7 @@ class BroadcastController extends Controller
     public function retryFailed(Request $request, int $id)
     {
         return new BroadcastResource(
-            $this->broadcasts->retryFailed($this->findForTenant($request, $id))->fresh(['connection', 'creator', 'tag'])
+            $this->broadcasts->retryFailed($this->findSendable($request, $id))->fresh(['connection', 'creator', 'tag'])
         );
     }
 
@@ -475,6 +484,11 @@ class BroadcastController extends Controller
             abort(404, 'Connection not found');
         }
 
+        // The campaign goes out as this number.
+        if (! $request->user()->canAccessConnection($connection)) {
+            $this->refuseConnection($request);
+        }
+
         if ($connection->status !== ConnectionStatus::Active) {
             throw ValidationException::withMessages([
                 'connection_id' => 'This connection is not active.',
@@ -487,7 +501,27 @@ class BroadcastController extends Controller
     private function findForTenant(Request $request, int $id): Broadcast
     {
         return Broadcast::with(['connection', 'creator', 'tag'])
-            ->where('tenant_id', $request->user()->tenant_id)
+            ->visibleTo($request->user())
             ->findOrFail($id);
+    }
+
+    /** A campaign this person may set sending, not only see. */
+    private function findSendable(Request $request, int $id): Broadcast
+    {
+        $broadcast = $this->findForTenant($request, $id);
+
+        if (! $broadcast->sendableBy($request->user())) {
+            $this->refuseConnection($request);
+        }
+
+        return $broadcast;
+    }
+
+    private function refuseConnection(Request $request): never
+    {
+        throw new HttpResponseException(response()->json([
+            'message' => __('access.connection_forbidden', [], $request->user()->localeCode()),
+            'code' => 'connection_forbidden',
+        ], 403));
     }
 }

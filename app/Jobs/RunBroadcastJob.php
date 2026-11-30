@@ -75,13 +75,13 @@ class RunBroadcastJob implements ShouldQueue
             return;
         }
 
-        $lastRecipient = $this->sendBatch($sender, $broadcast, $batch);
+        $this->sendBatch($sender, $broadcast, $batch);
 
         // Re-read: a pause or cancel may have landed while the batch was in
         // flight, and the counters were just written from under this instance.
         $broadcast->refresh();
 
-        broadcast(new BroadcastProgress($broadcast, $lastRecipient));
+        broadcast(new BroadcastProgress($broadcast));
 
         if (! $broadcast->status->isActive()) {
             return;
@@ -129,11 +129,8 @@ class RunBroadcastJob implements ShouldQueue
         });
     }
 
-    /**
-     * @param  Collection<int, BroadcastRecipient>  $batch
-     * @return string|null  The last person this batch reached.
-     */
-    private function sendBatch(BroadcastSender $sender, Broadcast $broadcast, Collection $batch): ?string
+    /** @param  Collection<int, BroadcastRecipient>  $batch */
+    private function sendBatch(BroadcastSender $sender, Broadcast $broadcast, Collection $batch): void
     {
         $channel = $broadcast->getRelationValue('connection')->channel;
         $tally = [
@@ -141,7 +138,6 @@ class RunBroadcastJob implements ShouldQueue
             RecipientStatus::Failed->value => 0,
             RecipientStatus::Skipped->value => 0,
         ];
-        $lastRecipient = null;
         $startedAt = now();
 
         foreach ($batch as $index => $recipient) {
@@ -163,7 +159,6 @@ class RunBroadcastJob implements ShouldQueue
 
             $status = $sender->send($broadcast, $recipient);
             $tally[$status->value] = ($tally[$status->value] ?? 0) + 1;
-            $lastRecipient = $recipient->displayName();
         }
 
         // One statement so the counters and the heartbeat can never disagree,
@@ -175,8 +170,6 @@ class RunBroadcastJob implements ShouldQueue
             'last_tick_at' => now(),
             'updated_at' => now(),
         ]);
-
-        return $lastRecipient;
     }
 
     /** @param  Collection<int, BroadcastRecipient>  $recipients  Claimed by this batch and never tried. */

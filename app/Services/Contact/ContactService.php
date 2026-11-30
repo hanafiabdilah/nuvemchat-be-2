@@ -10,6 +10,12 @@ class ContactService
     public function addContact(Connection $connection, array $data): Contact
     {
         $channel = ContactChannelFactory::make($connection->channel);
-        return $channel->addContact($connection, $data);
+        $contact = $channel->addContact($connection, $data);
+
+        // Whoever answers this connection is who added them, so they must be
+        // able to see them before the first message goes out.
+        ContactConnections::link($contact, $connection);
+
+        return $contact;
     }
 }

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\Crm\TaskPriority;
+use App\Services\Access\ContactAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -50,9 +51,21 @@ class CrmTask extends Model
         return $this->belongsTo(User::class, 'created_by');
     }
 
-    /** The tasks this user may see: everyone's in the workspace. */
+    /**
+     * The tasks this user may see: theirs (to do, or written by them), those
+     * about a customer, lead or deal they see (ContactAccess), and those about
+     * no person at all — a company's, or a plain reminder.
+     */
     public function scopeVisibleTo(Builder $query, User $user): Builder
     {
-        return $query->where('crm_tasks.tenant_id', $user->tenant_id);
+        return $query
+            ->where('crm_tasks.tenant_id', $user->tenant_id)
+            ->when(! ContactAccess::seesAll($user), fn (Builder $q) => $q->where(function (Builder $w) use ($user) {
+                $w->where('crm_tasks.assignee_user_id', $user->id)
+                    ->orWhere('crm_tasks.created_by', $user->id)
+                    ->orWhereNull('crm_tasks.customer_id')
+                    ->orWhere(fn (Builder $c) => ContactAccess::customerColumn($c, $user, 'crm_tasks.customer_id'));
+                ContactAccess::ownSubject($w, $user, 'crm_tasks');
+            }));
     }
 }

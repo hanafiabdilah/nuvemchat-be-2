@@ -5,6 +5,7 @@ namespace App\Services\Crm;
 use App\Models\CrmActivity;
 use App\Models\Customer;
 use App\Models\User;
+use App\Services\Access\ContactAccess;
 use Illuminate\Database\Eloquent\Model;
 
 /**
@@ -72,6 +73,36 @@ class CrmTimeline
         } finally {
             self::$attribution = $outer;
         }
+    }
+
+    /**
+     * Take out the name of a related customer the reader may not see. The
+     * entry itself stays: that this customer was related to someone is part of
+     * their own history.
+     *
+     * @param  iterable<int, CrmActivity>  $activities  read, about to be shown; never saved
+     */
+    public static function hideUnseenPeople(iterable $activities, User $viewer): void
+    {
+        if (ContactAccess::seesAll($viewer)) {
+            return;
+        }
+
+        $related = collect($activities)
+            ->filter(fn (CrmActivity $activity) => in_array($activity->type, [self::RELATIONSHIP_ADDED, self::RELATIONSHIP_REMOVED], true));
+
+        if ($related->isEmpty()) {
+            return;
+        }
+
+        $seen = Customer::query()->visibleTo($viewer)
+            ->whereIn('customers.id', $related->map(fn (CrmActivity $activity) => (int) ($activity->data['related_id'] ?? 0))->unique()->values())
+            ->pluck('customers.id')
+            ->flip();
+
+        $related
+            ->reject(fn (CrmActivity $activity) => $seen->has((int) ($activity->data['related_id'] ?? 0)))
+            ->each(fn (CrmActivity $activity) => $activity->data = ['related_id' => null, 'related_name' => null] + $activity->data);
     }
 
     /**

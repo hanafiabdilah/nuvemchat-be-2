@@ -4,6 +4,7 @@ namespace App\Http\Resources\Crm;
 
 use App\Http\Resources\TagResource;
 use App\Models\Contact;
+use App\Services\Access\ContactAccess;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Illuminate\Support\Collection;
@@ -39,6 +40,13 @@ class CustomerResource extends JsonResource
             ] : null,
             // The channels they write from, once each.
             'channels' => $contacts->map(fn (Contact $contact) => $contact->channel?->value)->filter()->unique()->values(),
+            // The connections they write to, once each — the ones this reader
+            // may open (the query that loaded them decided that).
+            'connections' => $contacts
+                ->flatMap(fn (Contact $contact) => $contact->relationLoaded('connections') ? $contact->connections : collect())
+                ->unique('id')
+                ->map(fn ($connection) => ContactAccess::presentConnection($connection))
+                ->values(),
             'contacts_count' => $contacts->count(),
             // The person's tags: the same on every linked contact (ContactTags
             // keeps them so), read as a union in case an old row disagrees.
