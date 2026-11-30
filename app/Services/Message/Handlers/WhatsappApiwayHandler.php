@@ -3,6 +3,7 @@
 namespace App\Services\Message\Handlers;
 
 use App\Exceptions\ChannelCapabilityException;
+use App\Exceptions\UnconfirmedSendException;
 use App\Enums\Conversation\Type as ConversationType;
 use App\Enums\Message\MessageType;
 use App\Enums\Message\PresenceKind;
@@ -13,6 +14,7 @@ use App\Models\Message;
 use App\Services\Media\MediaFilename;
 use App\Services\Media\MediaStorage;
 use App\Services\Message\ApiwaySendQueue;
+use App\Services\Message\ApiwaySendResponse;
 use App\Services\Message\AudioNormalizer;
 use App\Services\Flow\PixKeyNodes;
 use App\Services\Message\Contracts\MarksMessagesAsRead;
@@ -24,8 +26,12 @@ use App\Services\Message\MessageHandlerInterface;
 use App\Services\Message\OutboundMedia;
 use App\Services\Message\StickerMedia;
 use App\Services\Message\ViewOnce;
+use App\Support\Errors\HasUserSafeMessage;
+use App\Support\Errors\TransportFailure;
 use Carbon\Carbon;
 use Exception;
+use Illuminate\Http\Client\ConnectionException as HttpConnectionException;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -99,8 +105,12 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             'Authorization' => 'Bearer ' . $connection->credentials['token'],
         ])->post($this->base() . '/v1/message/send-' . $endpointType . '?instanceId=' . $connection->credentials['instance_id'], $payload);
 
-        if (!$response->successful()) {
-            throw new Exception("API Way rejected {$endpointType} URL: " . $response->body());
+        if (! ApiwaySendResponse::accepted($response)) {
+            $reason = "API Way rejected {$endpointType} URL: " . $response->body();
+
+            throw ApiwaySendResponse::mayHaveBeenDelivered($response)
+                ? new UnconfirmedSendException($reason)
+                : new Exception($reason);
         }
 
         $responseArray = $response->json();
@@ -120,6 +130,73 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
 
         return $message;
     }
+
+    /**
+     * What to store for a send, as the message's meta — or the exception that
+     * says it did not go.
+     *
+     * Every send here used to store whatever came back without asking, so a
+     * refusal became a message with one tick and the flow walked on as if the
+     * customer had it. Only an accepted send is stored as sent now. One nobody
+     * can vouch for is stored as unconfirmed, and a refused one throws, as on
+     * every other channel.
+     *
+     * @param  bool  $mayAlreadyBeSent  An earlier attempt at this same message
+     *                                  may have gone out, so a refusal of this
+     *                                  one does not mean the customer has nothing.
+     * @return array<string, mixed>
+     */
+    private function sendResult(Response $response, Conversation $conversation, string $kind, bool $mayAlreadyBeSent = false): array
+    {
+        if (ApiwaySendResponse::accepted($response)) {
+            return $response->json();
+        }
+
+        $context = [
+            'kind' => $kind,
+            'conversation_id' => $conversation->id,
+            'connection_id' => $conversation->connection_id,
+        ];
+
+        if (! $mayAlreadyBeSent && ! ApiwaySendResponse::mayHaveBeenDelivered($response)) {
+            throw ApiwaySendResponse::refusal($response, $context);
+        }
+
+        Log::warning('WhatsappApiwayHandler: the core could not confirm a send, it may have been delivered', $context + [
+            'status' => $response->status(),
+            'response' => mb_substr($response->body(), 0, 500),
+        ]);
+
+        $body = $response->json();
+
+        return array_merge(is_array($body) ? $body : [], [
+            ApiwaySendQueue::META_KEY => ApiwaySendQueue::unconfirmedState(),
+        ]);
+    }
+
+    /** Null for an unconfirmed send: there is no WhatsApp id for a receipt to match. */
+    private function externalId(array $result): ?string
+    {
+        return ApiwaySendQueue::isUnconfirmed($result) ? null : $this->getMessageId($result);
+    }
+
+    /** Whether a failed first attempt may have reached the customer anyway. */
+    private function mayAlreadyBeSent(\Throwable $th): bool
+    {
+        return $th instanceof UnconfirmedSendException
+            || ($th instanceof HttpConnectionException && ! TransportFailure::undelivered($th));
+    }
+
+    /**
+     * What a send leaves with when it fails: copy already written for a person
+     * goes out as it is, anything else behind a generic sentence that
+     * MessageService::guard() translates.
+     */
+    private function sendFailure(string $fallback, \Throwable $th): \Throwable
+    {
+        return $th instanceof HasUserSafeMessage ? $th : new Exception($fallback, 0, $th);
+    }
+
     /**
      * The id the WhatsApp node assigned to a message we just sent.
      *
@@ -244,7 +321,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'Authorization' => 'Bearer ' . $connection->credentials['token'],
             ])->post($this->base() . '/v1/message/send-text?instanceId=' . $connection->credentials['instance_id'], $payload);
 
-            $responseArray = $response->json();
+            $responseArray = $this->sendResult($response, $conversation, 'text');
 
             Log::info('WhatsappApiwayHandler: Text message sent', [
                 'response' => $responseArray,
@@ -253,7 +330,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ]);
 
             $message = $conversation->messages()->create([
-                'external_id' => $this->getMessageId($responseArray),
+                'external_id' => $this->externalId($responseArray),
                 'sender_type' => SenderType::Outgoing,
                 'message_type' => MessageType::Text,
                 'body' => $data['message'],
@@ -271,7 +348,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'connection_id' => $connection->id,
             ]);
 
-            throw new Exception('Failed to send WhatsApp message', 0, $th);
+            throw $this->sendFailure('Failed to send WhatsApp message', $th);
         }
     }
 
@@ -529,6 +606,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
         $connection = $conversation->connection;
 
         $media = OutboundMedia::fromData($data, 'image');
+        $mayAlreadyBeSent = false;
         if ($media && $media->isUrl()) {
             try {
                 return $this->sendMediaByUrl(
@@ -543,6 +621,8 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                     $data['message'] ?? null,
                 );
             } catch (\Throwable $th) {
+                $mayAlreadyBeSent = $this->mayAlreadyBeSent($th);
+
                 Log::warning('WhatsappApiwayHandler: URL image send failed, falling back to download', [
                     'error' => $th->getMessage(),
                     'conversation_id' => $conversation->id,
@@ -580,7 +660,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'Authorization' => 'Bearer ' . $connection->credentials['token'],
             ])->post($this->base() . '/v1/message/send-image?instanceId=' . $connection->credentials['instance_id'], $payload);
 
-            $responseArray = $response->json();
+            $responseArray = $this->sendResult($response, $conversation, 'image', $mayAlreadyBeSent);
 
             Log::info('WhatsappApiwayHandler: Image message sent', [
                 'response' => $responseArray,
@@ -589,7 +669,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ]);
 
             $message = $conversation->messages()->create([
-                'external_id' => $this->getMessageId($responseArray),
+                'external_id' => $this->externalId($responseArray),
                 'sender_type' => SenderType::Outgoing,
                 'message_type' => MessageType::Image,
                 'body' => $data['message'] ?? null,
@@ -615,7 +695,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'connection_id' => $connection->id,
             ]);
 
-            throw new Exception('Failed to send WhatsApp image message', 0, $th);
+            throw $this->sendFailure('Failed to send WhatsApp image message', $th);
         }
     }
 
@@ -636,11 +716,14 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
 
         $connection = $conversation->connection;
         $media = StickerMedia::prepare(OutboundMedia::fromData($data, 'sticker'));
+        $mayAlreadyBeSent = false;
 
         if ($media->isUrl()) {
             try {
                 return $this->sendMediaByUrl($conversation, $data, 'sticker', 'sticker', MessageType::Sticker, $media->url);
             } catch (\Throwable $th) {
+                $mayAlreadyBeSent = $this->mayAlreadyBeSent($th);
+
                 Log::warning('WhatsappApiwayHandler: URL sticker send failed, falling back to download', [
                     'error' => $th->getMessage(),
                     'conversation_id' => $conversation->id,
@@ -673,14 +756,10 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'Authorization' => 'Bearer '.$connection->credentials['token'],
             ])->post($this->base().'/v1/message/send-sticker?instanceId='.$connection->credentials['instance_id'], $payload);
 
-            if (! $response->successful()) {
-                throw new Exception('API Way rejected the sticker: '.$response->body());
-            }
-
-            $responseArray = $response->json() ?? [];
+            $responseArray = $this->sendResult($response, $conversation, 'sticker', $mayAlreadyBeSent);
 
             $message = $conversation->messages()->create([
-                'external_id' => $this->getMessageId($responseArray) ?: uniqid('apiway_', true),
+                'external_id' => $this->externalId($responseArray) ?: uniqid('apiway_', true),
                 'sender_type' => SenderType::Outgoing,
                 'message_type' => MessageType::Sticker,
                 'body' => null,
@@ -702,7 +781,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'connection_id' => $connection->id,
             ]);
 
-            throw new Exception('Failed to send WhatsApp sticker', 0, $th);
+            throw $this->sendFailure('Failed to send WhatsApp sticker', $th);
         }
     }
 
@@ -718,6 +797,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
         $connection = $conversation->connection;
 
         $media = OutboundMedia::fromData($data, 'audio');
+        $mayAlreadyBeSent = false;
         if ($media && $media->isUrl()) {
             try {
                 return $this->sendMediaByUrl(
@@ -729,6 +809,8 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                     $media->url,
                 );
             } catch (\Throwable $th) {
+                $mayAlreadyBeSent = $this->mayAlreadyBeSent($th);
+
                 Log::warning('WhatsappApiwayHandler: URL audio send failed, falling back to download', [
                     'error' => $th->getMessage(),
                     'conversation_id' => $conversation->id,
@@ -808,7 +890,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'Authorization' => 'Bearer ' . $connection->credentials['token'],
             ])->post($this->base() . '/v1/message/send-audio?instanceId=' . $connection->credentials['instance_id'], $payload);
 
-            $responseArray = $response->json();
+            $responseArray = $this->sendResult($response, $conversation, 'audio', $mayAlreadyBeSent);
 
             Log::info('WhatsappApiwayHandler: Audio message sent', [
                 'response' => $responseArray,
@@ -817,7 +899,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ]);
 
             $message = $conversation->messages()->create([
-                'external_id' => $this->getMessageId($responseArray),
+                'external_id' => $this->externalId($responseArray),
                 'sender_type' => SenderType::Outgoing,
                 'message_type' => MessageType::Audio,
                 'body' => null,
@@ -843,7 +925,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'connection_id' => $connection->id,
             ]);
 
-            throw new Exception('Failed to send WhatsApp audio message', 0, $th);
+            throw $this->sendFailure('Failed to send WhatsApp audio message', $th);
         }
     }
 
@@ -860,6 +942,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
         $tempPublicPath = null;
 
         $media = OutboundMedia::fromData($data, 'video');
+        $mayAlreadyBeSent = false;
         if ($media && $media->isUrl()) {
             try {
                 return $this->sendMediaByUrl(
@@ -874,6 +957,8 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                     $data['message'] ?? null,
                 );
             } catch (\Throwable $th) {
+                $mayAlreadyBeSent = $this->mayAlreadyBeSent($th);
+
                 Log::warning('WhatsappApiwayHandler: URL video send failed, falling back to download', [
                     'error' => $th->getMessage(),
                     'conversation_id' => $conversation->id,
@@ -918,7 +1003,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'Authorization' => 'Bearer ' . $connection->credentials['token'],
             ])->post($this->base() . '/v1/message/send-video?instanceId=' . $connection->credentials['instance_id'], $payload);
 
-            $responseArray = $response->json();
+            $responseArray = $this->sendResult($response, $conversation, 'video', $mayAlreadyBeSent);
 
             Log::info('WhatsappApiwayHandler: Video message sent', [
                 'response' => $responseArray,
@@ -927,7 +1012,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ]);
 
             $message = $conversation->messages()->create([
-                'external_id' => $this->getMessageId($responseArray),
+                'external_id' => $this->externalId($responseArray),
                 'sender_type' => SenderType::Outgoing,
                 'message_type' => MessageType::Video,
                 'body' => $data['message'] ?? null,
@@ -961,7 +1046,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'connection_id' => $connection->id,
             ]);
 
-            throw new Exception('Failed to send WhatsApp video message', 0, $th);
+            throw $this->sendFailure('Failed to send WhatsApp video message', $th);
         }
     }
 
@@ -978,6 +1063,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
         $tempPublicPath = null;
 
         $media = OutboundMedia::fromData($data, 'document');
+        $mayAlreadyBeSent = false;
         if ($media && $media->isUrl()) {
             try {
                 return $this->sendMediaByUrl(
@@ -996,6 +1082,8 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                     $data['message'] ?? null,
                 );
             } catch (\Throwable $th) {
+                $mayAlreadyBeSent = $this->mayAlreadyBeSent($th);
+
                 Log::warning('WhatsappApiwayHandler: URL document send failed, falling back to download', [
                     'error' => $th->getMessage(),
                     'conversation_id' => $conversation->id,
@@ -1048,7 +1136,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'Authorization' => 'Bearer ' . $connection->credentials['token'],
             ])->post($this->base() . '/v1/message/send-document?instanceId=' . $connection->credentials['instance_id'], $payload);
 
-            $responseArray = $response->json();
+            $responseArray = $this->sendResult($response, $conversation, 'document', $mayAlreadyBeSent);
 
             Log::info('WhatsappApiwayHandler: Document message sent', [
                 'response' => $responseArray,
@@ -1057,7 +1145,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ]);
 
             $message = $conversation->messages()->create([
-                'external_id' => $this->getMessageId($responseArray),
+                'external_id' => $this->externalId($responseArray),
                 'sender_type' => SenderType::Outgoing,
                 'message_type' => MessageType::Document,
                 'body' => $data['message'] ?? null,
@@ -1091,7 +1179,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
                 'connection_id' => $connection->id,
             ]);
 
-            throw new Exception('Failed to send WhatsApp document message', 0, $th);
+            throw $this->sendFailure('Failed to send WhatsApp document message', $th);
         }
     }
 

@@ -93,6 +93,7 @@ final class ApiwaySendQueue
     private const FAILURE_COPY = [
         'reachout_timelock' => 'WhatsApp refused to start a conversation from this number (error 463): the number is new, or it sent too fast to contacts who have not saved it.',
         'whatsapp_rejected' => 'WhatsApp refused this message.',
+        'not_found' => 'This contact is not on WhatsApp with this number.',
         'media_fetch_failed' => 'API Way could not download the file to send it.',
         'instance_not_connected' => 'The WhatsApp number was disconnected when API Way tried to send it.',
         'canceled' => 'The message was removed from the API Way queue before it was sent.',
@@ -126,6 +127,37 @@ final class ApiwaySendQueue
             'sent_at' => null,
             'error_code' => null,
         ];
+    }
+
+    /**
+     * The state of a send that never saw the queue: the core gave up waiting
+     * for its node, so nobody knows whether WhatsApp took it. Same word and
+     * same bubble as a queued send that ended that way. Nothing follows it up —
+     * there is no queue entry to look for, so it opens no row.
+     *
+     * @return array<string, mixed>
+     */
+    public static function unconfirmedState(): array
+    {
+        return [
+            'id' => null,
+            'status' => self::UNCONFIRMED,
+            'scheduled_at' => null,
+            'sent_at' => null,
+            'error_code' => 'timeout',
+        ];
+    }
+
+    /** @param  array<string, mixed>|null  $meta  A message's meta. */
+    public static function isUnconfirmed(?array $meta): bool
+    {
+        return ($meta[self::META_KEY]['status'] ?? null) === self::UNCONFIRMED;
+    }
+
+    /** The sentence `messages.error` holds for a core error code. */
+    public static function failureCopy(?string $errorCode): string
+    {
+        return self::FAILURE_COPY[$errorCode] ?? self::FAILURE_FALLBACK;
     }
 
     /**
@@ -421,7 +453,7 @@ final class ApiwaySendQueue
             'status' => $status,
             'sent_at' => $sentAt,
             'error_code' => $errorCode,
-        ]), $status === self::FAILED ? (self::FAILURE_COPY[$errorCode] ?? self::FAILURE_FALLBACK) : null);
+        ]), $status === self::FAILED ? self::failureCopy($errorCode) : null);
 
         $row->delete();
     }

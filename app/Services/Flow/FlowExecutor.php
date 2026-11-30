@@ -87,6 +87,7 @@ use App\Services\Crm\TaskService;
 use App\Services\Live\LiveActivity;
 use App\Services\Media\MediaStorage;
 use App\Services\Message\Apiway\ButtonReply;
+use App\Services\Message\ApiwaySendQueue;
 use App\Services\Message\InteractiveDelivery;
 use App\Services\Message\MessageService;
 use App\Services\Messaging\MessagingWindow;
@@ -494,7 +495,7 @@ class FlowExecutor
                         return;
                     }
 
-                    $this->failMessageNode($flowState, $node, $index, $delivery->reason);
+                    $this->failMessageNode($flowState, $node, $index, $delivery);
 
                     return;
                 }
@@ -546,7 +547,9 @@ class FlowExecutor
                 return BubbleDelivery::failed(null);
             }
 
-            Log::info('FlowExecutor: Message sent', [
+            $unconfirmed = ApiwaySendQueue::isUnconfirmed($message->meta);
+
+            Log::info($unconfirmed ? 'FlowExecutor: Message not confirmed by the channel' : 'FlowExecutor: Message sent', [
                 'message_id' => $message->id,
                 'conversation_id' => $conversation->id,
                 'node_id' => $node->id,
@@ -555,7 +558,7 @@ class FlowExecutor
 
             broadcast(new MessageReceived($message));
 
-            return BubbleDelivery::sent();
+            return $unconfirmed ? BubbleDelivery::unconfirmed() : BubbleDelivery::sent();
         } catch (\Throwable $th) {
             $retriable = TransportFailure::undelivered($th);
 
@@ -742,9 +745,10 @@ class FlowExecutor
      * Failed rather than Stopped: Stopped means a human took the conversation
      * off the bot, and these two should not read the same in the Live board.
      */
-    protected function failMessageNode(FlowState $flowState, FlowNode $node, int $index, ?string $reason): void
+    protected function failMessageNode(FlowState $flowState, FlowNode $node, int $index, BubbleDelivery $delivery): void
     {
         $position = $index + 1;
+        $reason = $delivery->reason;
 
         // The bubble this indicator was promising is never arriving.
         FlowPresence::stop($flowState->conversation);
@@ -755,6 +759,7 @@ class FlowExecutor
             'conversation_id' => $flowState->conversation_id,
             'index' => $index,
             'reason' => $reason,
+            'unconfirmed' => $delivery->unconfirmed,
         ]);
 
         // `reason` is already our own copy — MessageService::guard() translated
@@ -762,10 +767,16 @@ class FlowExecutor
         // put in front of an agent.
         SystemMessage::info(
             $flowState->conversation,
-            $reason
-                ? "The flow stopped: message {$position} could not be delivered. {$reason}"
-                : "The flow stopped: message {$position} could not be delivered.",
-            $reason ? 'flow_message_failed_reason' : 'flow_message_failed',
+            match (true) {
+                $delivery->unconfirmed => "The flow stopped: WhatsApp did not confirm message {$position}. It may have reached the customer, so check before sending it again.",
+                filled($reason) => "The flow stopped: message {$position} could not be delivered. {$reason}",
+                default => "The flow stopped: message {$position} could not be delivered.",
+            },
+            match (true) {
+                $delivery->unconfirmed => 'flow_message_unconfirmed',
+                filled($reason) => 'flow_message_failed_reason',
+                default => 'flow_message_failed',
+            },
             array_filter(['position' => $position, 'reason' => $reason]),
         );
 
@@ -833,7 +844,7 @@ class FlowExecutor
             }
 
             $this->clearMessageChain($flowState, $nodeId);
-            $this->failMessageNode($flowState, $node, $index, $delivery->reason);
+            $this->failMessageNode($flowState, $node, $index, $delivery);
 
             return;
         }
@@ -1599,13 +1610,23 @@ class FlowExecutor
         // "não entendi" landing after "vou te transferir" reads like two bots.
         if (($message = InteractiveNodes::invalidMessage($data)) !== '') {
             // Already interpolated with the rest of the node's copy.
-            $sent = $this->messageService->sendMessage($flowState->conversation, [
-                'message' => $message,
-            ]);
+            // A refused explanation must not cost the customer the branch, nor
+            // the webhook that brought their reply.
+            try {
+                $sent = $this->messageService->sendMessage($flowState->conversation, [
+                    'message' => $message,
+                ]);
 
-            if ($sent) {
-                $sent->update(['sent_by_flow_id' => $flowState->flow_id]);
-                broadcast(new MessageReceived($sent));
+                if ($sent) {
+                    $sent->update(['sent_by_flow_id' => $flowState->flow_id]);
+                    broadcast(new MessageReceived($sent));
+                }
+            } catch (\Throwable $th) {
+                Log::error('FlowExecutor: Failed to send the invalid option message', [
+                    'node_id' => $node->id,
+                    'conversation_id' => $flowState->conversation_id,
+                    'error' => $th->getMessage(),
+                ]);
             }
         }
 
@@ -3355,13 +3376,24 @@ class FlowExecutor
         if ($awayMessage) {
             $awayMessage = $this->interpolateVariables($awayMessage, $flowState);
 
-            $message = $this->messageService->sendMessage($flowState->conversation, [
-                'message' => $awayMessage,
-            ]);
+            try {
+                $message = $this->messageService->sendMessage($flowState->conversation, [
+                    'message' => $awayMessage,
+                ]);
 
-            if ($message) {
-                $message->update(['sent_by_flow_id' => $flowState->flow_id]);
-                broadcast(new MessageReceived($message));
+                if ($message) {
+                    $message->update(['sent_by_flow_id' => $flowState->flow_id]);
+                    broadcast(new MessageReceived($message));
+                }
+            } catch (\Throwable $th) {
+                // Not marked as sent: the customer has not been told yet, and
+                // whatever comes after this must still run.
+                Log::error('FlowExecutor: Failed to send the away message', [
+                    'conversation_id' => $flowState->conversation_id,
+                    'error' => $th->getMessage(),
+                ]);
+
+                return;
             }
         }
 

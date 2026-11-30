@@ -19,6 +19,7 @@ use App\Models\Message;
 use App\Models\User;
 use App\Services\Conversation\ConversationResolver;
 use App\Services\Conversation\OutboundConversationResolver;
+use App\Services\Message\ApiwaySendQueue;
 use App\Services\Message\Handlers\EmailHandler;
 use App\Services\Message\MessageService;
 use App\Services\Messaging\FreeFormWindow;
@@ -144,7 +145,7 @@ class BroadcastSender
 
         $this->announce($conversation, $message);
 
-        return $this->finish($recipient, RecipientStatus::Sent, null);
+        return $this->finish($recipient, RecipientStatus::Sent, $this->unconfirmedNote($message));
     }
 
     /**
@@ -197,7 +198,26 @@ class BroadcastSender
 
         $this->announce($conversation, $message);
 
+        // Closing the thread would hide the one message nobody can vouch for.
+        if (($note = $this->unconfirmedNote($message)) !== null) {
+            return $this->finish($recipient, RecipientStatus::Sent, $note);
+        }
+
         return $this->finish($recipient, RecipientStatus::Sent, $this->resolveAfterSend($broadcast, $conversation, $creator));
+    }
+
+    /**
+     * What the row says when the channel never confirmed the send.
+     *
+     * The row stays sent for the same reason as in resolveAfterSend(): the
+     * message may be on the customer's phone, and "retry failed" would send it
+     * a second time.
+     */
+    private function unconfirmedNote(?Message $message): ?string
+    {
+        return ApiwaySendQueue::isUnconfirmed($message?->meta)
+            ? 'WhatsApp did not confirm this message — it may have reached the customer, so check before sending it again'
+            : null;
     }
 
     /**

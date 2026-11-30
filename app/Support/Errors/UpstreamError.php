@@ -437,6 +437,26 @@ final class UpstreamError
     private static function apiwayCore(string $m, string $code): ?array
     {
         return match (true) {
+            $code === 'whatsapp_rejected' => [
+                'whatsapp_rejected',
+                'O WhatsApp recusou esta mensagem, então ela não foi entregue.',
+                422,
+            ],
+
+            $code === 'instance_not_connected' => [
+                'apiway_instance_unpaired',
+                'O número de WhatsApp desta conexão está desconectado, então a mensagem não foi entregue. Leia o QR Code novamente na tela da conexão.',
+                422,
+            ],
+
+            // The customer's number, not the connection's: the entries below
+            // would send the reader to check a number that is fine.
+            str_contains($m, 'not on whatsapp') => [
+                'number_not_on_whatsapp',
+                'Este contato não tem WhatsApp neste número, então a mensagem não foi entregue.',
+                422,
+            ],
+
             // The session has no node behind it: the instance is no longer
             // provisioned. "not connected" sends a business owner to check
             // their phone and their wifi, the one place the problem is not.

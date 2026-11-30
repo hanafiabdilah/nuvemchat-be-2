@@ -4,6 +4,7 @@ namespace App\Services\V1\SendMessage\Handlers;
 
 use App\Enums\Connection\Channel;
 use App\Models\Connection;
+use App\Services\Message\ApiwaySendResponse;
 use App\Services\Message\Handlers\WhatsappApiwayHandler as PanelHandler;
 use App\Services\V1\SendMessage\OutgoingMessage;
 use App\Services\V1\SendMessage\SendMessageHandlerInterface;
@@ -37,7 +38,7 @@ class WhatsappApiwayHandler implements SendMessageHandlerInterface
                 'Authorization' => 'Bearer ' . $connection->credentials['token'],
             ])->post($this->base() . '/v1/message/' . $endpoint . '?instanceId=' . $connection->credentials['instance_id'], $payload);
 
-            if (!$response->successful()) {
+            if (! ApiwaySendResponse::accepted($response)) {
                 Log::error('WhatsappApiwayHandler: Failed to send message', [
                     'response_status' => $response->status(),
                     'response_body' => $response->body(),
