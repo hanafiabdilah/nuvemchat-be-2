@@ -2,8 +2,7 @@
 
 namespace App\Http\Resources;
 
-use App\Models\FlowEdge;
-use App\Models\FlowNode;
+use App\Models\Flow;
 use App\Services\Flow\FlowLanguages;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
@@ -20,6 +19,12 @@ use Illuminate\Http\Resources\Json\JsonResource;
  */
 class FlowSummaryResource extends JsonResource
 {
+    /** @param  array{nodes: list<array<string, mixed>>, edges: list<array<string, int>>}  $preview  From FlowPreviews. */
+    public function __construct(Flow $flow, private readonly array $preview)
+    {
+        parent::__construct($flow);
+    }
+
     public function toArray(Request $request): array
     {
         return [
@@ -38,20 +43,7 @@ class FlowSummaryResource extends JsonResource
             'last_updated_at' => $this->last_updated_at,
             'created_at' => $this->created_at,
             'updated_at' => $this->updated_at,
-            'preview' => $this->when($this->resource->relationLoaded('nodes'), fn () => [
-                'nodes' => $this->nodes->map(fn (FlowNode $node) => [
-                    'id' => $node->id,
-                    'type' => $node->type->value,
-                    'x' => (float) $node->position_x,
-                    'y' => (float) $node->position_y,
-                ])->values(),
-                'edges' => $this->resource->relationLoaded('edges')
-                    ? $this->edges->map(fn (FlowEdge $edge) => [
-                        'source' => $edge->source_node_id,
-                        'target' => $edge->target_node_id,
-                    ])->values()
-                    : [],
-            ]),
+            'preview' => $this->preview,
         ];
     }
 }

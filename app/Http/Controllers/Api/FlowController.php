@@ -12,6 +12,7 @@ use App\Models\FlowNode;
 use App\Services\Flow\FlowBlueprint;
 use App\Services\Flow\FlowGraph;
 use App\Services\Flow\FlowLanguages;
+use App\Services\Flow\FlowPreviews;
 use App\Services\Flow\LegacyWaitUpgrade;
 use App\Services\Flow\RetiredNodes;
 use App\Services\FlowAssistant\FlowAssistantService;
@@ -51,16 +52,19 @@ class FlowController extends Controller
         // a screen showing twenty flows must not ship twenty flows.
         $flows = Flow::where('tenant_id', auth()->user()->tenant_id)
             ->withCount('nodes')
-            ->with([
-                'nodes' => fn ($query) => $query->select(['id', 'flow_id', 'type', 'position_x', 'position_y']),
-                'edges',
-            ])
             ->orderBy('name', 'ASC')
             ->get();
 
-        return response()->json([
-            'data' => FlowSummaryResource::collection($flows),
-        ]);
+        // Each flow becomes JSON as soon as its shape is read, so only a batch
+        // of shapes is ever in memory — see FlowPreviews. Not a streamed
+        // response: a failure half way must still be an error, not half a list.
+        $items = [];
+
+        foreach (FlowPreviews::each($flows) as [$flow, $preview]) {
+            $items[] = json_encode(new FlowSummaryResource($flow, $preview), JSON_THROW_ON_ERROR);
+        }
+
+        return JsonResponse::fromJsonString('{"data":['.implode(',', $items).']}');
     }
 
     /**
