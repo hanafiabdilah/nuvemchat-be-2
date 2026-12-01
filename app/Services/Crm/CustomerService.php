@@ -5,6 +5,7 @@ namespace App\Services\Crm;
 use App\Enums\Broadcast\AddressType;
 use App\Enums\Crm\CustomerStatus;
 use App\Models\Company;
+use App\Models\Connection;
 use App\Models\Contact;
 use App\Models\Conversation;
 use App\Models\Customer;
@@ -121,12 +122,13 @@ class CustomerService
      * charge, the customer would vanish from their screen as it was saved.
      *
      * @param  array<string, mixed>  $data  validated
+     * @param  Connection|null  $connection  whose attendants see them from the start
      */
-    public function create(User $actor, array $data): Customer
+    public function create(User $actor, array $data, ?Connection $connection = null): Customer
     {
         $data['owner_user_id'] ??= ContactAccess::seesAll($actor) ? null : $actor->id;
 
-        $customer = DB::transaction(function () use ($actor, $data) {
+        $customer = DB::transaction(function () use ($actor, $data, $connection) {
             $customer = Customer::create([
                 'tenant_id' => $actor->tenant_id,
                 'name' => $data['name'],
@@ -140,12 +142,61 @@ class CustomerService
                 'custom_fields' => CustomFields::apply($actor->tenant_id, 'customer', [], $data['custom_fields'] ?? []) ?: null,
             ]);
 
+            if ($connection) {
+                $this->giveConnection($customer, $connection);
+            }
+
             CrmTimeline::record($customer, CrmTimeline::CREATED, $actor, ['source' => $customer->source]);
 
             return $customer;
         });
 
         return $customer;
+    }
+
+    /**
+     * Put a customer who was already here on a connection.
+     *
+     * Filling in only does it for one who is on no connection at all, given or
+     * through a channel contact: anything else would show somebody's customer
+     * to a second team. Replacing makes this the connection they were given,
+     * but takes away only the ones `$actor` may open — an import does not take
+     * a customer off a colleague's connection — and never touches where their
+     * channel contacts belong, which is where they actually write.
+     *
+     * @return bool whether anything changed
+     */
+    public function placeOnConnection(Customer $customer, User $actor, Connection $connection, bool $replace): bool
+    {
+        if (! $replace) {
+            $placed = DB::table('customer_connections')->where('customer_id', $customer->id)->exists()
+                || DB::table('contact_connections')
+                    ->join('contacts', 'contacts.id', '=', 'contact_connections.contact_id')
+                    ->where('contacts.customer_id', $customer->id)
+                    ->exists();
+
+            return ! $placed && $this->giveConnection($customer, $connection);
+        }
+
+        return DB::transaction(function () use ($customer, $actor, $connection) {
+            $removed = DB::table('customer_connections')
+                ->where('customer_id', $customer->id)
+                ->where('connection_id', '!=', $connection->id)
+                ->when(! $actor->canAccessAllConnections(), fn ($q) => $q->whereIn('connection_id', $actor->accessibleConnectionIds()))
+                ->delete();
+
+            return $this->giveConnection($customer, $connection) || $removed > 0;
+        });
+    }
+
+    /** @return bool whether they did not have it yet */
+    private function giveConnection(Customer $customer, Connection $connection): bool
+    {
+        return DB::table('customer_connections')->insertOrIgnore([
+            'customer_id' => $customer->id,
+            'connection_id' => $connection->id,
+            'created_at' => now(),
+        ]) > 0;
     }
 
     /** @param  array<string, mixed>  $data  validated */
@@ -444,6 +495,13 @@ class CustomerService
             $exists = CustomerRelationship::query()->where('customer_id', $row->customer_id)->where('related_customer_id', $target->id)->exists();
             $exists || $row->customer_id === $target->id ? $row->delete() : $row->update(['related_customer_id' => $target->id]);
         }
+
+        // On every connection either of them was given.
+        DB::table('customer_connections')->insertOrIgnore(
+            DB::table('customer_connections')->where('customer_id', $source->id)->get()
+                ->map(fn ($row) => ['customer_id' => $target->id, 'connection_id' => $row->connection_id, 'created_at' => $row->created_at])
+                ->all()
+        );
 
         // Their leads, deals and tasks are the same person's now.
         \App\Models\Lead::query()->where('customer_id', $source->id)->update(['customer_id' => $target->id]);

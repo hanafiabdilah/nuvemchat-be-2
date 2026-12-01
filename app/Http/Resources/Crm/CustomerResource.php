@@ -40,11 +40,14 @@ class CustomerResource extends JsonResource
             ] : null,
             // The channels they write from, once each.
             'channels' => $contacts->map(fn (Contact $contact) => $contact->channel?->value)->filter()->unique()->values(),
-            // The connections they write to, once each — the ones this reader
-            // may open (the query that loaded them decided that).
+            // The connections they write to or were imported into, once each —
+            // the ones this reader may open (the query that loaded them
+            // decided that).
             'connections' => $contacts
                 ->flatMap(fn (Contact $contact) => $contact->relationLoaded('connections') ? $contact->connections : collect())
+                ->concat($this->relationLoaded('connections') ? $this->connections : [])
                 ->unique('id')
+                ->sortBy('name')
                 ->map(fn ($connection) => ContactAccess::presentConnection($connection))
                 ->values(),
             'contacts_count' => $contacts->count(),

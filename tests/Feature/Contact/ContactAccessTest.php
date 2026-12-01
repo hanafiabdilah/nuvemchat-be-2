@@ -335,6 +335,136 @@ test('an import neither changes nor names somebody else\'s customer', function (
         ->and(Customer::firstWhere('phone', '5511900000007')->owner_user_id)->toBe($this->fabio->id);
 });
 
+describe('importing into a connection', function () {
+    beforeEach(function () {
+        $this->import = function (User $user, string $csv, ?int $connectionId, string $onMatch = 'fill') {
+            $preview = $this->actingAs($user)
+                ->post('/api/customers/import/preview', ['file' => UploadedFile::fake()->createWithContent('c.csv', $csv)])
+                ->assertOk()->json();
+
+            return $this->actingAs($user)->postJson('/api/customers/import', [
+                'token' => $preview['token'], 'mapping' => $preview['mapping'], 'on_match' => $onMatch, 'connection_id' => $connectionId,
+            ]);
+        };
+        $this->given = fn (Customer $customer) => $customer->connections()->pluck('connections.id')->all();
+    });
+
+    test('everyone on it sees the customers from the start, and nobody else does', function () {
+        $second = CrmFixtures::user(ACCESS_PERMISSIONS, $this->manager->tenant, 'Cati', seesAll: false);
+        $second->connections()->attach($this->lineA->id);
+        $this->manager->connections()->attach($this->lineA->id);
+
+        ($this->import)($this->manager, "nome,telefone\nAna,5511900000001\n", $this->lineA->id)
+            ->assertOk()->assertJsonPath('created', 1);
+
+        expect(($this->names)($this->fabio))->toBe(['Ana'])
+            ->and(($this->names)($second))->toBe(['Ana'])
+            ->and(($this->names)($this->giseli))->toBe([])
+            ->and(($this->names)($this->fabio, "connection[]={$this->lineA->id}"))->toBe(['Ana'])
+            ->and(($this->names)($this->manager, "connection[]={$this->lineB->id}"))->toBe([]);
+
+        $customer = Customer::firstWhere('name', 'Ana');
+        expect($customer->owner_user_id)->toBeNull();
+
+        $this->actingAs($this->fabio)->getJson('/api/customers')->assertJsonPath('data.0.connections.0.name', 'Line A');
+        $this->actingAs($this->fabio)->getJson("/api/customers/{$customer->id}")->assertOk()->assertJsonPath('data.connections.0.name', 'Line A');
+        $this->assertDatabaseHas('audit_logs', ['action' => 'crm.import']);
+    });
+
+    test('the person in charge in the file still counts, alongside the connection', function () {
+        ($this->import)($this->fabio, "nome,telefone,responsavel\nAna,5511900000001,Giseli\nBeto,5511900000002,\n", $this->lineA->id)->assertOk();
+
+        expect(($this->names)($this->fabio))->toBe(['Ana', 'Beto'])
+            ->and(($this->names)($this->giseli))->toBe(['Ana'])
+            ->and(Customer::firstWhere('name', 'Beto')->owner_user_id)->toBe($this->fabio->id);
+
+        $row = $this->actingAs($this->giseli)->getJson('/api/customers')->json('data.0');
+        expect($row['connections'])->toBe([]);
+    });
+
+    test('writing in on another connection adds to it, shown once each', function () {
+        ($this->import)($this->fabio, "nome,telefone\nAna,5511900000001\n", $this->lineA->id)->assertOk();
+        $contact = CrmFixtures::contact($this->lineB, '5511900000001', 'Ana');
+        CrmFixtures::conversation($contact, $this->lineA);
+
+        expect(Customer::count())->toBe(1)
+            ->and(($this->names)($this->fabio))->toBe(['Ana'])
+            ->and(($this->names)($this->giseli))->toBe(['Ana']);
+
+        $shown = $this->actingAs($this->manager)->getJson('/api/customers')->json('data.0.connections');
+        expect(collect($shown)->pluck('name')->all())->toBe(['Line A', 'Line B']);
+    });
+
+    test('only a connection the importer has, refused before the file is used up', function () {
+        $stranger = CrmFixtures::user(ACCESS_PERMISSIONS, name: 'Other workspace');
+        $foreign = CrmFixtures::connection($stranger, name: 'Foreign');
+        $csv = "nome,telefone\nAna,5511900000001\n";
+        $preview = $this->actingAs($this->fabio)->post('/api/customers/import/preview', ['file' => UploadedFile::fake()->createWithContent('c.csv', $csv)])->json();
+        $commit = fn (?int $connection) => $this->actingAs($this->fabio)->postJson('/api/customers/import', [
+            'token' => $preview['token'], 'mapping' => $preview['mapping'], 'on_match' => 'fill', 'connection_id' => $connection,
+        ]);
+
+        $commit($this->lineB->id)->assertUnprocessable()->assertJsonValidationErrorFor('connection_id');
+        $commit($foreign->id)->assertUnprocessable();
+        expect(Customer::where('tenant_id', $this->manager->tenant_id)->count())->toBe(0);
+
+        $commit($this->lineA->id)->assertOk()->assertJsonPath('created', 1);
+    });
+
+    test('filling in only places a customer who is on no connection', function () {
+        $loose = Customer::create(['tenant_id' => $this->manager->tenant_id, 'name' => 'Solta', 'phone' => '5511900000001', 'status' => 'new']);
+        $writes = Customer::find(CrmFixtures::contact($this->lineB, '5511900000002', 'Beto')->customer_id);
+        $given = Customer::create(['tenant_id' => $this->manager->tenant_id, 'name' => 'Dada', 'phone' => '5511900000003', 'status' => 'new']);
+        $given->connections()->attach($this->lineB->id);
+        $this->manager->connections()->attach($this->lineA->id);
+        $csv = "nome,telefone\nSolta,5511900000001\nBeto,5511900000002\nDada,5511900000003\n";
+
+        ($this->import)($this->manager, $csv, $this->lineA->id, 'skip')->assertOk()->assertJsonPath('unchanged', 3);
+        expect(($this->given)($loose))->toBe([]);
+
+        ($this->import)($this->manager, $csv, $this->lineA->id)->assertOk()
+            ->assertJsonPath('updated', 1)->assertJsonPath('unchanged', 2);
+
+        expect(($this->given)($loose))->toBe([$this->lineA->id])
+            ->and(($this->given)($writes))->toBe([])
+            ->and(($this->given)($given))->toBe([$this->lineB->id])
+            ->and(($this->names)($this->fabio))->toBe(['Solta']);
+    });
+
+    test('replacing moves a customer, but never off a connection the importer cannot open', function () {
+        $customer = Customer::create(['tenant_id' => $this->manager->tenant_id, 'name' => 'Ana', 'phone' => '5511900000001', 'status' => 'new', 'owner_user_id' => $this->fabio->id]);
+        $customer->connections()->attach($this->lineB->id);
+        $csv = "nome,telefone\nAna,5511900000001\n";
+
+        ($this->import)($this->fabio, $csv, $this->lineA->id, 'overwrite')->assertOk();
+        expect(($this->given)($customer))->toEqualCanonicalizing([$this->lineA->id, $this->lineB->id]);
+
+        // Both lines are the manager's to move between; the file picked wrong is put right.
+        $this->manager->connections()->attach([$this->lineA->id, $this->lineB->id]);
+        ($this->import)($this->manager->fresh(), $csv, $this->lineB->id, 'overwrite')->assertOk();
+        expect(($this->given)($customer))->toBe([$this->lineB->id]);
+    });
+
+    test('no connection leaves the ones they have alone', function () {
+        $customer = Customer::create(['tenant_id' => $this->manager->tenant_id, 'name' => 'Ana', 'phone' => '5511900000001', 'status' => 'new']);
+        $customer->connections()->attach($this->lineB->id);
+
+        ($this->import)($this->manager, "nome,telefone\nAna,5511900000001\n", null, 'overwrite')->assertOk();
+
+        expect(($this->given)($customer))->toBe([$this->lineB->id]);
+    });
+
+    test('merging two customers keeps the connections of both', function () {
+        [$a, $b] = collect(['A', 'B'])->map(fn ($name) => Customer::create(['tenant_id' => $this->manager->tenant_id, 'name' => $name, 'status' => 'new']))->all();
+        $a->connections()->attach($this->lineA->id);
+        $b->connections()->attach([$this->lineA->id, $this->lineB->id]);
+
+        $this->actingAs($this->manager)->postJson("/api/customers/{$a->id}/merge", ['source_id' => $b->id])->assertOk();
+
+        expect(($this->given)($a))->toEqualCanonicalizing([$this->lineA->id, $this->lineB->id]);
+    });
+});
+
 test('a campaign goes out only from a connection they have, to contacts they see', function () {
     Queue::fake();
     $mine = CrmFixtures::contact($this->lineA, '5511900000001', 'Ana');

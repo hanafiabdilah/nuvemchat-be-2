@@ -71,6 +71,7 @@ class CompanyController extends Controller
                 'contacts:id,customer_id,channel,photo_profile',
                 'contacts.tags',
                 'contacts.connections' => ContactAccess::shownConnections($user),
+                'connections' => ContactAccess::shownConnections($user),
                 'owner:id,name,avatar_path',
             ])
             ->withMax('conversations as last_interaction_at', 'last_message_at')

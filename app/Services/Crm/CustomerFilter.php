@@ -96,10 +96,9 @@ final class CustomerFilter
             })
             ->when($filters['status'] ?? null, fn (Builder $q, array $status) => $q->whereIn('customers.status', $status))
             ->when($filters['channel'] ?? null, fn (Builder $q, array $channels) => $q->whereHas('contacts', fn (Builder $c) => $c->whereIn('channel', $channels)))
-            ->when($filters['connection'] ?? null, fn (Builder $q, array $connections) => $q->whereHas(
-                'contacts',
-                fn (Builder $c) => ContactAccess::onConnections($c, $viewer, array_map('intval', $connections)),
-            ))
+            ->when($filters['connection'] ?? null, function (Builder $q, array $connections) use ($viewer) {
+                ContactAccess::customersOnConnections($q, $viewer, array_map('intval', $connections));
+            })
             ->when($filters['tags'] ?? null, fn (Builder $q, array $tags) => $q->whereHas('contacts.tags', fn (Builder $t) => $t->whereIn('tags.id', $tags)))
             ->when($filters['company_id'] ?? null, fn (Builder $q, int $company) => $q->where('customers.company_id', $company))
             ->when($filters['owner'] ?? null, function (Builder $q, string $owner) use ($viewer) {

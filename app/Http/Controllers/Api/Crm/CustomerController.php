@@ -66,6 +66,7 @@ class CustomerController extends Controller
         $customer->load([
             'contacts.tags',
             'contacts.connections' => ContactAccess::shownConnections($user),
+            'connections' => ContactAccess::shownConnections($user),
             'company',
             'owner',
             // A relationship is a name: only the people this viewer sees.
@@ -432,6 +433,7 @@ class CustomerController extends Controller
                 'contacts:id,customer_id,channel,photo_profile',
                 'contacts.tags',
                 'contacts.connections' => ContactAccess::shownConnections($user),
+                'connections' => ContactAccess::shownConnections($user),
                 'company:id,name',
                 'owner:id,name,avatar_path',
             ])

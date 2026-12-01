@@ -4,6 +4,7 @@ namespace App\Services\Crm;
 
 use App\Enums\Crm\CustomerStatus;
 use App\Models\Company;
+use App\Models\Connection;
 use App\Models\Customer;
 use App\Models\Tag;
 use App\Models\Tenant;
@@ -30,6 +31,11 @@ use Illuminate\Validation\ValidationException;
  * An address book — a phone's .vcf, or what Google Contacts exports — is read
  * by ContactBook into the same table first, so it is mapped, matched and
  * reported like any spreadsheet.
+ *
+ * A file can be imported into a connection: everyone on it sees these
+ * customers, who have no conversation yet to say so (ContactAccess). It is one
+ * choice for the whole file, not a column, and it comes on top of the person
+ * in charge.
  *
  * Tags live on a customer's channel contacts, so they can only be put on
  * customers who already have one; anything that cannot be applied is reported
@@ -163,9 +169,10 @@ final class CustomerImport
     /**
      * @param  array<string, int|null>  $mapping  field (or "custom.{key}") => column index
      * @param  string|null  $areaCode  put in front of Brazilian numbers saved without one
+     * @param  Connection|null  $connection  the connection the customers go to; the caller checked that `$actor` may open it
      * @return array{created: int, updated: int, unchanged: int, skipped: int, rows: list<array{row: int, name: string|null, status: string, message: string|null}>}
      */
-    public function commit(User $actor, string $token, array $mapping, string $onMatch, ?string $areaCode = null): array
+    public function commit(User $actor, string $token, array $mapping, string $onMatch, ?string $areaCode = null, ?Connection $connection = null): array
     {
         $cached = Cache::get($this->cacheKey($actor->tenant_id, $token));
 
@@ -189,6 +196,7 @@ final class CustomerImport
             'tags' => Tag::query()->where('tenant_id', $actor->tenant_id)->get(['id', 'name'])->keyBy(fn ($t) => mb_strtolower($t->name)),
             'calling_code' => $actor->tenant?->market?->phone_country,
             'area_code' => ImportPhone::valid($areaCode),
+            'connection' => $connection,
         ];
 
         $report = ['created' => 0, 'updated' => 0, 'unchanged' => 0, 'skipped' => 0, 'rows' => []];
@@ -325,7 +333,7 @@ final class CustomerImport
                 ...$fields,
                 'source' => $fields['source'] ?? 'import',
                 'custom_fields' => $custom,
-            ]);
+            ], $context['connection']);
 
             if (filled($row['tags'] ?? null)) {
                 $notes[] = __('crm.import.tags_need_contact');
@@ -358,13 +366,14 @@ final class CustomerImport
 
         $tagged = filled($row['tags'] ?? null) ? $this->applyTags($actor, $existing, (string) $row['tags'], $context, $notes) : false;
 
-        if ($changes === []) {
-            return [$tagged ? 'updated' : 'unchanged', $notes];
+        if ($changes !== []) {
+            $this->customers->update($existing, $actor, $changes);
         }
 
-        $this->customers->update($existing, $actor, $changes);
+        $placed = $context['connection']
+            && $this->customers->placeOnConnection($existing, $actor, $context['connection'], replace: $onMatch === 'overwrite');
 
-        return ['updated', $notes];
+        return [$changes !== [] || $tagged || $placed ? 'updated' : 'unchanged', $notes];
     }
 
     /**

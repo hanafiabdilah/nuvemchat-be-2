@@ -12,11 +12,12 @@ use Illuminate\Database\Query\Builder;
  * definition behind every `visibleTo()` scope of the contact book and the CRM.
  *
  * A person sees a customer when either is true:
- *  - one of the customer's contacts belongs to a connection they may open
- *    (contact_connections + connection_user — the rule the inbox follows), or
+ *  - the customer is on a connection they may open: one of their contacts
+ *    belongs to it (contact_connections), or they were imported into it
+ *    (customer_connections); or
  *  - they are the person in charge of the customer. That half is what keeps an
- *    imported customer, who has no conversation and so no connection, on the
- *    screen of whoever looks after them.
+ *    customer imported without a connection, who has no conversation to take
+ *    one from, on the screen of whoever looks after them.
  *
  * Both halves at once, on purpose: a customer of Ana's who writes to Bruno's
  * number is seen by the two of them. Bruno is answering them, and Ana still
@@ -46,12 +47,28 @@ final class ContactAccess
     {
         $query->where(fn ($q) => $q
             ->where("{$table}.owner_user_id", $user->id)
-            ->orWhereExists(fn (Builder $exists) => $exists
+            ->orWhere(fn ($on) => self::onAnyConnection($on, $table, self::connectionIds($user))));
+    }
+
+    /**
+     * Through a channel contact, or given to the customer by an import.
+     *
+     * @param  array<int, int>  $connectionIds
+     */
+    private static function onAnyConnection(BuilderContract $query, string $table, array $connectionIds): void
+    {
+        $query
+            ->whereExists(fn (Builder $exists) => $exists
                 ->selectRaw('1')
                 ->from('contacts as access_contacts')
                 ->join('contact_connections as access_links', 'access_links.contact_id', '=', 'access_contacts.id')
                 ->whereColumn('access_contacts.customer_id', "{$table}.id")
-                ->whereIn('access_links.connection_id', self::connectionIds($user))));
+                ->whereIn('access_links.connection_id', $connectionIds))
+            ->orWhereExists(fn (Builder $exists) => $exists
+                ->selectRaw('1')
+                ->from('customer_connections as access_given')
+                ->whereColumn('access_given.customer_id', "{$table}.id")
+                ->whereIn('access_given.connection_id', $connectionIds));
     }
 
     /**
@@ -106,19 +123,41 @@ final class ContactAccess
     }
 
     /**
-     * The list filter: contacts that belong to any of these connections.
+     * The connections this person may filter a list by.
      *
      * Somebody who does not see every contact may only ask about their own
      * connections. "Which of my customers also write to Bruno" is a question
      * about Bruno's contacts.
      *
      * @param  array<int, int>  $connectionIds
+     * @return array<int, int>
+     */
+    private static function askable(User $user, array $connectionIds): array
+    {
+        return self::seesAll($user)
+            ? $connectionIds
+            : array_values(array_intersect($connectionIds, self::connectionIds($user)));
+    }
+
+    /**
+     * The customer list's filter: on any of these connections.
+     *
+     * @param  array<int, int>  $connectionIds
+     */
+    public static function customersOnConnections(BuilderContract $query, User $user, array $connectionIds): void
+    {
+        $query->where(fn ($q) => self::onAnyConnection($q, 'customers', self::askable($user, $connectionIds)));
+    }
+
+    /**
+     * The contact book's filter: contacts that belong to any of these
+     * connections, as its connection column says.
+     *
+     * @param  array<int, int>  $connectionIds
      */
     public static function onConnections(BuilderContract $query, User $user, array $connectionIds): void
     {
-        if (! self::seesAll($user)) {
-            $connectionIds = array_values(array_intersect($connectionIds, self::connectionIds($user)));
-        }
+        $connectionIds = self::askable($user, $connectionIds);
 
         $query->whereExists(fn (Builder $exists) => $exists
             ->selectRaw('1')

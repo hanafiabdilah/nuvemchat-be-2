@@ -7,6 +7,7 @@ use App\Services\Access\ContactAccess;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
@@ -44,6 +45,15 @@ class Customer extends Model
     public function contacts(): HasMany
     {
         return $this->hasMany(Contact::class);
+    }
+
+    /**
+     * The connections given to the customer themselves, by an import. Where
+     * their channel contacts belong is on each contact (Contact::connections).
+     */
+    public function connections(): BelongsToMany
+    {
+        return $this->belongsToMany(Connection::class, 'customer_connections');
     }
 
     public function company(): BelongsTo
