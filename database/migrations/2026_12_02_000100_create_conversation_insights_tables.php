@@ -82,8 +82,8 @@ return new class extends Migration
             $table->timestamp('analyzed_at')->nullable();
             $table->timestamps();
 
-            $table->index(['tenant_id', 'resolved_at']);
-            $table->index(['tenant_id', 'outcome']);
+            $table->index(['tenant_id', 'resolved_at'], 'ci_tenant_resolved_index');
+            $table->index(['tenant_id', 'outcome'], 'ci_tenant_outcome_index');
         });
 
         Schema::create('conversation_insight_agents', function (Blueprint $table) {
@@ -100,8 +100,11 @@ return new class extends Migration
             $table->timestamp('resolved_at')->nullable();
             $table->timestamps();
 
-            $table->unique(['conversation_insight_id', 'user_id']);
-            $table->index(['tenant_id', 'user_id', 'resolved_at']);
+            // ⚠️ Named by hand: Laravel's generated names for these pass
+            // MySQL's 64-character limit, which SQLite (the test suite) does
+            // not enforce — the first deploy failed on exactly this.
+            $table->unique(['conversation_insight_id', 'user_id'], 'cia_insight_user_unique');
+            $table->index(['tenant_id', 'user_id', 'resolved_at'], 'cia_tenant_user_resolved_index');
         });
 
         Schema::create('contact_insights', function (Blueprint $table) {
