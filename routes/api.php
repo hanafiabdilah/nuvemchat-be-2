@@ -62,6 +62,7 @@ use App\Http\Controllers\Api\BroadcastController;
 use App\Http\Controllers\Api\Catalog\OrderController as CatalogOrderController;
 use App\Http\Controllers\Api\Catalog\ProductController as CatalogProductController;
 use App\Http\Controllers\Api\Incident\IncidentController;
+use App\Http\Controllers\Api\InsightController;
 use App\Http\Controllers\Api\Incident\IncidentTemplateController;
 use App\Http\Controllers\Api\Reservations\ReservableServiceController;
 use App\Http\Controllers\Api\Reservations\ReservationController;
@@ -347,6 +348,28 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
             Route::post('/', [IncidentTemplateController::class, 'store'])->middleware('permission:incidents.manage')->name('store');
             Route::put('/{id}', [IncidentTemplateController::class, 'update'])->whereNumber('id')->middleware('permission:incidents.manage')->name('update');
             Route::delete('/{id}', [IncidentTemplateController::class, 'destroy'])->whereNumber('id')->middleware('permission:incidents.manage')->name('destroy');
+        });
+
+        // AI reports (App\Services\Insights): every resolved conversation is
+        // read once by the workspace's AI analyst, in the background; these
+        // routes are SQL over what it stored. Owner-only permissions by
+        // default — they judge the team's work and quote customers. Under
+        // user.locale so the written summary comes back in the reader's
+        // language.
+        Route::prefix('insights')->name('insights.')->middleware('feature:ai_insights')->group(function () {
+            Route::get('/settings', [InsightController::class, 'settings'])->middleware('permission:insights.view|insights.manage')->name('settings');
+            Route::put('/settings', [InsightController::class, 'updateSettings'])->middleware(['permission:insights.manage', 'throttle:30,1,insights-settings'])->name('settings.update');
+            Route::get('/settings/key', [InsightController::class, 'keySettings'])->middleware('permission:insights.manage')->name('key');
+            Route::put('/settings/key', [InsightController::class, 'updateKeySettings'])->middleware(['permission:insights.manage', 'throttle:20,1,insights-key'])->name('key.update');
+
+            Route::get('/overview', [InsightController::class, 'overview'])->middleware('permission:insights.view')->name('overview');
+            Route::get('/opportunities', [InsightController::class, 'opportunities'])->middleware('permission:insights.view')->name('opportunities');
+            Route::get('/agents/{userId}', [InsightController::class, 'agent'])->whereNumber('userId')->middleware('permission:insights.view')->name('agent');
+            Route::get('/contacts/{contactId}', [InsightController::class, 'contact'])->whereNumber('contactId')->middleware('permission:insights.view')->name('contact');
+
+            Route::get('/summaries', [InsightController::class, 'summaries'])->middleware('permission:insights.view')->name('summaries');
+            // One paid AI run per press.
+            Route::post('/summaries', [InsightController::class, 'createSummary'])->middleware(['permission:insights.view', 'throttle:10,1,insights-summary'])->name('summaries.store');
         });
     });
 

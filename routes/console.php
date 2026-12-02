@@ -266,6 +266,14 @@ Schedule::command('incidents:tick')
     ->withoutOverlapping(5)
     ->onFailure(fn () => logger()->error('Incident tick failed'));
 
+// AI reports: queue the resolved conversations the observer did not (bulk
+// resolutions, a worker that died, a balance that was empty at the time).
+// Only workspaces with the reports on, only the last two days.
+Schedule::command('insights:sweep')
+    ->hourlyAt(20)
+    ->withoutOverlapping(30)
+    ->onFailure(fn () => logger()->error('Insights sweep failed'));
+
 // Fire Instagram posts whose scheduled time has come, and re-dispatch any whose
 // publish chain died mid-flight. Both halves are idempotent: the job claims the
 // post before doing anything, and the publisher reuses containers it already

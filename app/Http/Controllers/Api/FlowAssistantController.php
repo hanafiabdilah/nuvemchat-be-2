@@ -4,31 +4,19 @@ namespace App\Http\Controllers\Api;
 
 use App\Exceptions\Billing\CreditExhaustedException;
 use App\Exceptions\UpstreamServiceException;
+use App\Http\Controllers\Concerns\ChoosesWorkspaceAiKey;
 use App\Http\Controllers\Controller;
-use App\Http\Resources\AiHubProviderCredentialResource;
-use App\Models\AiHubProviderCredential;
 use App\Models\Flow;
 use App\Models\FlowAssistantMessage;
 use App\Models\FlowEdge;
 use App\Models\GalleryAsset;
 use App\Models\Tenant;
-use App\Services\AiAgentHub\AiAgentHubService;
-use App\Services\AiAgentHub\AiAgentHubTenantService;
-use App\Services\AiAgentHub\AiHubFieldErrors;
-use App\Services\AiTokens\AiTokenPool;
-use App\Services\AiTokens\AiTokenRentalService;
-use App\Services\AiTokens\KnownModelPrices;
-use App\Services\Credits\CreditPricing;
-use App\Services\Credits\CreditService;
 use App\Services\Flow\FlowBlueprint;
 use App\Services\Flow\FlowVocabulary;
 use App\Services\FlowAssistant\FlowAssistantConfig;
 use App\Services\FlowAssistant\FlowAssistantService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Validation\Rule;
-use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
@@ -44,6 +32,8 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  */
 class FlowAssistantController extends Controller
 {
+    use ChoosesWorkspaceAiKey;
+
     /**
      * How much of the thread is replayed to the model.
      *
@@ -101,181 +91,47 @@ class FlowAssistantController extends Controller
      * up the flow assistant may have neither. Choosing the assistant's key is
      * part of using the assistant.
      */
-    public function settings(Request $request, AiTokenPool $pool, AiTokenRentalService $rentals, CreditService $credits): JsonResponse
+    public function settings(Request $request): JsonResponse
     {
         return response()->json([
-            'data' => $this->settingsPayload($request->user()->tenant, $pool, $rentals, $credits),
+            'data' => $this->settingsPayload($request->user()->tenant),
         ]);
     }
 
     /**
-     * Choose the key and model the assistant runs on.
-     *
-     * Three ways in, the same three the AI agent form offers: a key the
-     * workspace already registered, a key pasted here (registered on the way,
-     * and then listed with the others), or a key rented from the platform.
-     * Renting happens server-side so this works without the AI agent
-     * permissions; it is idempotent per provider, so choosing a rented model
-     * again never mints a second rental.
+     * Choose the key and model the assistant runs on — see
+     * {@see ChoosesWorkspaceAiKey} for the three ways in.
      */
-    public function updateSettings(
-        Request $request,
-        AiTokenPool $pool,
-        AiTokenRentalService $rentals,
-        CreditService $credits,
-        AiAgentHubTenantService $hub,
-    ): JsonResponse {
-        $validated = $request->validate([
-            'mode' => ['required', Rule::in(['own', 'rented'])],
-            'model' => ['required', 'string', 'max:100'],
-            'provider_credential_id' => ['nullable', 'integer'],
-            'provider' => ['nullable', 'string', 'max:50'],
-            'api_key' => ['nullable', 'string', 'max:512'],
-            'name' => ['nullable', 'string', 'max:255'],
-        ]);
-
+    public function updateSettings(Request $request): JsonResponse
+    {
+        $validated = $request->validate($this->aiKeyRules());
         $tenant = $request->user()->tenant;
-        $model = trim($validated['model']);
-        $provider = strtoupper((string) ($validated['provider'] ?? ''));
 
-        if ($validated['mode'] === 'rented') {
-            if (! in_array($provider, $this->rentableProviders($tenant, $pool, $rentals), true)) {
-                throw ValidationException::withMessages([
-                    'provider' => 'This provider cannot be rented right now. Use your own key, or pick another model.',
-                ]);
-            }
+        $credential = $this->resolveAiKeyCredential($tenant, $validated, 'Flow assistant key');
 
-            try {
-                $credential = $rentals->ensureUsable($rentals->rent($tenant, $provider));
-            } catch (UpstreamServiceException $e) {
-                throw $e;
-            } catch (\RuntimeException $e) {
-                // The pool ran dry between the list and the click: a stock
-                // problem with an action behind it, worded as TokenRentalController
-                // words it.
-                Log::warning('Flow assistant: token rental refused', [
-                    'tenant_id' => $tenant->id,
-                    'provider' => $provider,
-                    'error' => $e->getMessage(),
-                ]);
-
-                throw ValidationException::withMessages([
-                    'provider' => 'Não há tokens desta plataforma disponíveis para aluguel no momento. Tente novamente mais tarde.',
-                ]);
-            }
-        } elseif (filled($validated['api_key'] ?? null)) {
-            if (! in_array($provider, KnownModelPrices::providers(), true)) {
-                throw ValidationException::withMessages(['provider' => 'Choose the provider this key belongs to.']);
-            }
-
-            $credential = AiHubFieldErrors::guard(
-                fn () => $hub->createProviderCredential(app(AiAgentHubService::class)->createTenant($tenant), [
-                    'provider' => $provider,
-                    'name' => trim((string) ($validated['name'] ?? '')) ?: 'Flow assistant key',
-                    'apiKey' => trim($validated['api_key']),
-                    'defaultModel' => $model,
-                ]),
-                AiHubFieldErrors::CREDENTIAL,
-                ['apiKey' => 'api_key', 'defaultModel' => 'model'],
-            );
-        } else {
-            $credential = $this->ownCredentials($tenant)
-                ->firstWhere('id', (int) ($validated['provider_credential_id'] ?? 0));
-
-            if ($credential === null) {
-                throw ValidationException::withMessages([
-                    'provider_credential_id' => 'Choose one of your keys, or add a new one.',
-                ]);
-            }
-        }
-
-        $this->assistant->configure($tenant, $credential, $model);
+        $this->assistant->configure($tenant, $credential, trim($validated['model']));
 
         return response()->json([
-            'data' => $this->settingsPayload($tenant, $pool, $rentals, $credits),
+            'data' => $this->settingsPayload($tenant),
         ]);
     }
 
     /** @return array<string, mixed> */
-    private function settingsPayload(Tenant $tenant, AiTokenPool $pool, AiTokenRentalService $rentals, CreditService $credits): array
+    private function settingsPayload(Tenant $tenant): array
     {
         // Renting or pasting a key may have opened the workspace's AI hub scope
         // during this request, after an earlier read cached its absence.
         $tenant->unsetRelation('aiHubTenant');
 
         $setting = $this->assistant->settingFor($tenant);
-        $configured = $setting?->isConfigured() && $setting->providerCredential !== null;
-        $currency = $credits->currencyFor($tenant);
 
-        return [
-            'configured' => (bool) $configured,
-            'mode' => $configured ? ($setting->isRented() ? 'rented' : 'own') : null,
-            'model' => $configured ? $setting->model : null,
-            'credential' => $configured ? new AiHubProviderCredentialResource($setting->providerCredential) : null,
-            'default_model' => FlowAssistantConfig::DEFAULT_MODEL,
-            // Own keys: the agent-capable providers we know, and their models
-            // for the picker. The list is the whole choice — no typed ids.
-            'providers' => KnownModelPrices::providers(),
-            'models' => array_map(fn (array $model) => [
-                'provider' => $model['provider'],
-                'id' => $model['id'],
-                'name' => $model['name'],
-            ], KnownModelPrices::all()),
-            'credentials' => AiHubProviderCredentialResource::collection($this->ownCredentials($tenant)),
-            'rental' => [
-                'enabled' => (bool) config('ai.credits.enabled', true),
-                'available_providers' => $this->rentableProviders($tenant, $pool, $rentals),
-                'models' => CreditPricing::rentableModels($this->rentableProviders($tenant, $pool, $rentals), $currency),
-                'balance_cents' => $credits->balanceCents($tenant),
-            ],
-        ];
-    }
-
-    /**
-     * The workspace's own keys that can power an agent — never a rented one
-     * (that is the other mode) and never an audio-only provider, which the hub
-     * refuses as an agent's brain.
-     *
-     * @return \Illuminate\Support\Collection<int, AiHubProviderCredential>
-     */
-    private function ownCredentials(Tenant $tenant)
-    {
-        $aiHubTenant = $tenant->aiHubTenant;
-
-        if ($aiHubTenant === null) {
-            return collect();
-        }
-
-        return $aiHubTenant->providerCredentials()
-            ->owned()
-            ->orderByDesc('created_at')
-            ->get()
-            ->filter(fn (AiHubProviderCredential $c) => in_array(strtoupper((string) $c->provider), KnownModelPrices::providers(), true))
-            ->values();
-    }
-
-    /**
-     * Providers the workspace could rent today, plus the ones it already does
-     * — the rule TokenRentalController follows, so a pool key that has since
-     * filled up does not make the assistant's current choice vanish.
-     *
-     * @return list<string>
-     */
-    private function rentableProviders(Tenant $tenant, AiTokenPool $pool, AiTokenRentalService $rentals): array
-    {
-        if (! config('ai.credits.enabled', true)) {
-            return [];
-        }
-
-        $providers = array_merge(
-            $pool->availableProviders(),
-            $rentals->rentals($tenant)->pluck('provider')->all(),
+        return $this->aiKeyChoicePayload(
+            $tenant,
+            (bool) $setting?->isConfigured(),
+            $setting?->providerCredential,
+            $setting?->model,
+            FlowAssistantConfig::DEFAULT_MODEL,
         );
-
-        return array_values(array_filter(
-            array_unique(array_map('strtoupper', $providers)),
-            fn (string $provider) => in_array($provider, KnownModelPrices::providers(), true),
-        ));
     }
 
     /**

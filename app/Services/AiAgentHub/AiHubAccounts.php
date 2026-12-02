@@ -7,6 +7,7 @@ use App\Models\AiHubApiKey;
 use App\Models\AiHubProviderCredential;
 use App\Models\AiHubTenant;
 use App\Models\FlowAssistantSetting;
+use App\Models\InsightSetting;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
@@ -137,7 +138,8 @@ class AiHubAccounts
         $hasData = AiHubAgent::query()->where('ai_hub_tenant_id', $tenant->id)->exists()
             || AiHubProviderCredential::query()->where('ai_hub_tenant_id', $tenant->id)->exists()
             || AiHubApiKey::query()->where('ai_hub_tenant_id', $tenant->id)->exists()
-            || FlowAssistantSetting::query()->where('tenant_id', $tenant->tenant_id)->exists();
+            || FlowAssistantSetting::query()->where('tenant_id', $tenant->tenant_id)->exists()
+            || InsightSetting::query()->where('tenant_id', $tenant->tenant_id)->whereNotNull('hub_agent_id')->exists();
 
         return $hasData ? self::MODE_SHARED : self::MODE_ISOLATED;
     }

@@ -379,12 +379,47 @@ class CreditService
         ?string $model,
         array $meta = [],
     ): ?CreditTransaction {
+        return $this->chargeUtilityRun($tenant, "flow-assistant:{$hubRunId}", 'Flow assistant', 'flow_assistant', $costUsd, $provider, $model, $meta);
+    }
+
+    /**
+     * Bill one run of the AI analyst behind the conversation reports
+     * (App\Services\Insights) to the prepaid balance — same pricing and same
+     * idempotency as the flow assistant: a run with no `ai_hub_runs` row of
+     * its own, keyed by the hub's run id.
+     */
+    public function chargeInsightRun(
+        Tenant $tenant,
+        string $hubRunId,
+        ?float $costUsd,
+        ?string $provider,
+        ?string $model,
+        array $meta = [],
+    ): ?CreditTransaction {
+        return $this->chargeUtilityRun($tenant, "insights:{$hubRunId}", 'AI reports', 'insights', $costUsd, $provider, $model, $meta);
+    }
+
+    /**
+     * A run of one of the workspace's platform-managed agents (the flow
+     * assistant, the reports analyst): no conversation to bill against, just
+     * the hub's run id as the ledger's idempotency key.
+     */
+    private function chargeUtilityRun(
+        Tenant $tenant,
+        string $reference,
+        string $label,
+        string $purpose,
+        ?float $costUsd,
+        ?string $provider,
+        ?string $model,
+        array $meta,
+    ): ?CreditTransaction {
         $price = CreditPricing::priceRun($costUsd, $provider, $model, $this->currencyFor($tenant));
 
         if ($price['estimated'] || ($price['rate_missing'] ?? false)) {
-            Log::warning('CreditService: flow assistant run priced without a reported cost or rate', [
+            Log::warning("CreditService: {$purpose} run priced without a reported cost or rate", [
                 'tenant_id' => $tenant->id,
-                'hub_run_id' => $hubRunId,
+                'reference' => $reference,
                 'estimated' => $price['estimated'],
                 'rate_missing' => $price['rate_missing'] ?? false,
                 'cents' => $price['cents'],
@@ -396,12 +431,12 @@ class CreditService
             CreditTransactionType::Usage,
             -$price['cents'],
             [
-                'reference' => "flow-assistant:{$hubRunId}",
+                'reference' => $reference,
                 'cost_usd' => $price['cost_usd'],
                 'usd_rate' => $price['rate'],
                 'markup_pct' => $price['markup_pct'],
-                'description' => trim('Flow assistant · '.($provider ?? 'AI').' '.($model ?? '')),
-                'meta' => ['estimated' => $price['estimated'], 'purpose' => 'flow_assistant'] + $meta,
+                'description' => trim($label.' · '.($provider ?? 'AI').' '.($model ?? '')),
+                'meta' => ['estimated' => $price['estimated'], 'purpose' => $purpose] + $meta,
             ],
         );
     }

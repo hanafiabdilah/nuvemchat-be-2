@@ -8,6 +8,7 @@ use App\Models\AiHubProviderCredential;
 use App\Models\AiTokenPoolKey;
 use App\Models\AiHubTenant;
 use App\Models\FlowAssistantSetting;
+use App\Models\InsightSetting;
 use App\Models\FlowNode;
 use App\Models\Tenant;
 use App\Services\AiAgentHub\AiAgentHubService;
@@ -162,6 +163,10 @@ class AiTokenRentalService
 
         if (FlowAssistantSetting::where('ai_hub_provider_credential_id', $credential->id)->exists()) {
             abort(422, 'Still used by the flow assistant. Choose another key for it first (Flows › AI assistant › Key settings).');
+        }
+
+        if (InsightSetting::where('ai_hub_provider_credential_id', $credential->id)->exists()) {
+            abort(422, 'Still used by the AI reports. Choose another key for them first (AI reports › Settings).');
         }
 
         $this->tenantService->deleteProviderCredential($credential);
@@ -537,6 +542,11 @@ class AiTokenRentalService
         });
 
         FlowAssistantService::repoint($old, $new);
+
+        // The reports analyst follows the same way: its fingerprint changes
+        // with the credential, so its hub agent re-points on its next run.
+        InsightSetting::where('ai_hub_provider_credential_id', $old->id)
+            ->update(['ai_hub_provider_credential_id' => $new->id]);
     }
 
     /**

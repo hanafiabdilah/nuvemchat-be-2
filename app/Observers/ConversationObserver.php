@@ -8,6 +8,7 @@ use App\Events\Widget\WidgetConversationStatusChanged;
 use App\Models\Conversation;
 use App\Services\Conversation\SystemMessage;
 use App\Services\Flow\FlowExecutor;
+use App\Services\Insights\ConversationAnalyzer;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
 
@@ -91,6 +92,13 @@ class ConversationObserver
         // Notify the embedded widget SDK when this conversation belongs to a Live Chat Widget channel.
         if ($conversation->connection?->channel === Channel::LiveChatWidget) {
             broadcast(new WidgetConversationStatusChanged($conversation, $oldStatus, $newStatus));
+        }
+
+        // AI reports: a finished conversation is read once, a little later
+        // (the closing message lands first). Cheap when the workspace has the
+        // reports off, and never throws — see ConversationAnalyzer::queue().
+        if ($newStatus === Status::Resolved) {
+            ConversationAnalyzer::queue($conversation);
         }
     }
 

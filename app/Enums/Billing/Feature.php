@@ -110,6 +110,16 @@ enum Feature: string
     case MetaAds = 'meta_ads';
 
     /**
+     * AI reports on the conversations: every resolved thread is read once by an
+     * AI analyst, and the workspace gets reviews of each attendant with tips,
+     * the sales that were lost and why, and each customer's preferences. The
+     * analysis runs on the workspace's own AI key or one it rents (charged to
+     * its balance), chosen on the reports page. No plan has it until somebody
+     * ticks it in the Back Office.
+     */
+    case AiInsights = 'ai_insights';
+
+    /**
      * The add-ons that used to come with `chat` and were split out of it. A
      * plan that has `chat` keeps all of them unless someone turns one off —
      * the migration that introduced them granted them that way.
@@ -145,6 +155,7 @@ enum Feature: string
             self::YoutubeManagement => 'YouTube management',
             self::Campaigns => 'Campaigns',
             self::MetaAds => 'Meta Ads metrics',
+            self::AiInsights => 'AI conversation reports',
         };
     }
 
@@ -166,6 +177,7 @@ enum Feature: string
             self::YoutubeManagement => 'Connect YouTube channels, upload and schedule videos, and moderate their comments. Needs `chat`.',
             self::Campaigns => 'Broadcast campaigns, and sending one message to conversations picked in the inbox. Needs `chat`.',
             self::MetaAds => 'Connects the workspace\'s Meta ad accounts and reads the cost of each ad, for ad spend, cost per lead and ROAS in Statistics → Sales and in the operation summary on WhatsApp. Needs `statistics`.',
+            self::AiInsights => 'Every resolved conversation is read once by an AI analyst: reviews of each attendant with improvement tips, potential versus lost sales with the reasons, and each customer\'s preferences. Runs on the workspace\'s own AI key or one it rents (charged to its balance).',
         };
     }
 }

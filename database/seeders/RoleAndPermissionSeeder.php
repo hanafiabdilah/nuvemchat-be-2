@@ -221,6 +221,13 @@ class RoleAndPermissionSeeder extends Seeder
             // chosen connection.
             'incidents.view',
             'incidents.manage',
+
+            // AI reports: every resolved conversation read once by an AI
+            // analyst. `view` reads the reviews of the team and the customer
+            // profiles; `manage` switches it on and picks the key it is
+            // charged to. Owner only by default.
+            'insights.view',
+            'insights.manage',
         ];
 
         foreach ($permissions as $permission) {
