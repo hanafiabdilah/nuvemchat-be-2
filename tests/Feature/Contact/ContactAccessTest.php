@@ -465,6 +465,141 @@ describe('importing into a connection', function () {
     });
 });
 
+describe('one number shared by several attendants', function () {
+    beforeEach(function () {
+        // Line A is shared by Fabio and Giseli, each seeing their own customers.
+        $this->giseli->connections()->attach($this->lineA->id);
+        $this->lineA->update(['contact_visibility' => 'handler']);
+        $this->fabio = $this->fabio->fresh();
+        $this->giseli = $this->giseli->fresh();
+    });
+
+    test('each sees the customers whose conversation they handle; nobody sees the queue\'s', function () {
+        $ana = CrmFixtures::contact($this->lineA, '5511900000001', 'Ana');
+        $beto = CrmFixtures::contact($this->lineA, '5511900000002', 'Beto');
+        $caio = CrmFixtures::contact($this->lineA, '5511900000003', 'Caio');
+        CrmFixtures::conversation($ana, $this->lineA, ['status' => 'active', 'user_id' => $this->fabio->id]);
+        CrmFixtures::conversation($beto, $this->lineA, ['status' => 'active', 'user_id' => $this->giseli->id]);
+        CrmFixtures::conversation($caio, $this->lineA);
+
+        expect(($this->names)($this->fabio))->toBe(['Ana'])
+            ->and(($this->names)($this->giseli))->toBe(['Beto'])
+            ->and(($this->names)($this->manager))->toBe(['Ana', 'Beto', 'Caio'])
+            ->and(($this->book)($this->fabio))->toBe(['Ana'])
+            ->and(($this->book)($this->giseli))->toBe(['Beto']);
+    });
+
+    test('the inbox does not change: both still see every conversation of the number', function () {
+        $ana = CrmFixtures::contact($this->lineA, '5511900000001', 'Ana');
+        $mine = CrmFixtures::conversation($ana, $this->lineA, ['status' => 'active', 'user_id' => $this->fabio->id]);
+        $queued = CrmFixtures::conversation(CrmFixtures::contact($this->lineA, '5511900000003', 'Caio'), $this->lineA);
+
+        foreach ([$this->fabio, $this->giseli] as $user) {
+            expect(Conversation::query()->visibleTo($user)->pluck('id')->all())->toEqualCanonicalizing([$mine->id, $queued->id]);
+        }
+    });
+
+    test('a transfer hands the customer over, unless the first attendant still looks after them', function () {
+        $ana = CrmFixtures::contact($this->lineA, '5511900000001', 'Ana');
+        $thread = CrmFixtures::conversation($ana, $this->lineA, ['status' => 'active', 'user_id' => $this->fabio->id]);
+
+        $thread->update(['user_id' => $this->giseli->id]);
+        expect(($this->names)($this->fabio))->toBe([])
+            ->and(($this->names)($this->giseli))->toBe(['Ana']);
+
+        // Another conversation of theirs Fabio handled, or being in charge of them, keeps them his too.
+        CrmFixtures::conversation($ana, $this->lineA, ['status' => 'resolved', 'user_id' => $this->fabio->id]);
+        expect(($this->names)($this->fabio))->toBe(['Ana']);
+
+        Conversation::query()->where('user_id', $this->fabio->id)->update(['user_id' => $this->giseli->id]);
+        Customer::whereKey($ana->customer_id)->update(['owner_user_id' => $this->fabio->id]);
+        expect(($this->names)($this->fabio))->toBe(['Ana'])
+            ->and(($this->names)($this->giseli))->toBe(['Ana']);
+    });
+
+    test('the team\'s other numbers keep showing everything', function () {
+        $ana = CrmFixtures::contact($this->lineA, '5511900000001', 'Ana');
+        CrmFixtures::conversation($ana, $this->lineB);
+
+        // Giseli is on line B, whose contacts the whole team sees.
+        expect(($this->names)($this->giseli))->toBe(['Ana'])
+            ->and(($this->names)($this->fabio))->toBe([]);
+    });
+
+    test('importing into the number does not hand the customers to everyone on it', function () {
+        $preview = $this->actingAs($this->manager)
+            ->post('/api/customers/import/preview', ['file' => UploadedFile::fake()->createWithContent('c.csv', "nome,telefone,responsavel\nAna,5511900000001,Fabio\nBeto,5511900000002,\n")])
+            ->json();
+        $this->manager->connections()->attach($this->lineA->id);
+        $this->actingAs($this->manager->fresh())->postJson('/api/customers/import', [
+            'token' => $preview['token'], 'mapping' => $preview['mapping'], 'on_match' => 'fill', 'connection_id' => $this->lineA->id,
+        ])->assertOk()->assertJsonPath('created', 2);
+
+        expect(($this->names)($this->fabio))->toBe(['Ana'])
+            ->and(($this->names)($this->giseli))->toBe([])
+            ->and(($this->names)($this->manager))->toBe(['Ana', 'Beto']);
+    });
+
+    test('a contact added by hand belongs to whoever added it', function () {
+        $api = CrmFixtures::connection($this->fabio, Channel::WhatsappApiway, 'API Way');
+        $api->update(['credentials' => ['instance_id' => 'i', 'token' => 't'], 'contact_visibility' => 'handler']);
+        $this->giseli->connections()->attach($api->id);
+        Http::fake(['*/v1/contacts/phone-exists*' => Http::response(['exists' => true, 'phoneNumber' => '5511900000009'], 200)]);
+
+        $this->actingAs($this->fabio->fresh())
+            ->postJson('/api/contacts', ['name' => 'Novo', 'phone_number' => '5511900000009', 'connection_id' => $api->id])
+            ->assertSuccessful();
+
+        expect(($this->names)($this->fabio->fresh()))->toBe(['Novo'])
+            ->and(($this->names)($this->giseli->fresh()))->toBe([]);
+    });
+
+    test('a group on the number stays visible to everyone on it', function () {
+        $group = Contact::create(['tenant_id' => $this->manager->tenant_id, 'external_id' => '120363@g.us', 'channel' => 'whatsapp_official', 'name' => 'Grupo', 'is_group' => true, 'group_removed_at' => now()]);
+        ContactConnections::link($group, $this->lineA);
+
+        foreach ([$this->fabio, $this->giseli] as $user) {
+            $this->actingAs($user)->getJson('/api/groups/removed')->assertOk()->assertJsonCount(1, 'data');
+        }
+    });
+
+    test('a colleague\'s campaign on the number is not shown, but the manager sees it', function () {
+        Queue::fake();
+        $ana = CrmFixtures::contact($this->lineA, '5511900000001', 'Ana');
+        CrmFixtures::conversation($ana, $this->lineA, ['status' => 'active', 'user_id' => $this->fabio->id]);
+
+        $id = $this->actingAs($this->fabio)
+            ->postJson('/api/broadcasts', BroadcastFixtures::templateCampaign($this->lineA, ['contact_ids' => [$ana->id]]))
+            ->assertCreated()->json('data.id');
+
+        $this->actingAs($this->giseli)->getJson('/api/broadcasts')->assertJsonCount(0, 'data');
+        $this->actingAs($this->giseli)->getJson("/api/broadcasts/{$id}/recipients")->assertNotFound();
+        $this->actingAs($this->manager)->getJson("/api/broadcasts/{$id}")->assertOk();
+    });
+
+    test('the setting is the connection\'s, kept on a copy and refused for e-mail', function () {
+        $owner = User::factory()->create(['tenant_id' => $this->manager->tenant_id]);
+        $owner->assignRole(Role::findOrCreate('owner', 'web'));
+        $owner->givePermissionTo([Permission::findOrCreate('connections.update', 'web'), Permission::findOrCreate('connections.create', 'web')]);
+        $as = fn () => $this->actingAs($owner->fresh());
+
+        $as()->putJson("/api/connections/{$this->lineB->id}", ['name' => 'Line B', 'contact_visibility' => 'handler'])
+            ->assertOk()->assertJsonPath('data.contact_visibility', 'handler');
+        $as()->putJson("/api/connections/{$this->lineB->id}", ['name' => 'Line B', 'contact_visibility' => 'everyone'])
+            ->assertUnprocessable();
+        // Leaving the field out keeps it.
+        $as()->putJson("/api/connections/{$this->lineB->id}", ['name' => 'Line B renamed'])
+            ->assertOk()->assertJsonPath('data.contact_visibility', 'handler');
+
+        $email = CrmFixtures::connection($owner, Channel::Email, 'Mail');
+        $as()->putJson("/api/connections/{$email->id}", ['name' => 'Mail', 'contact_visibility' => 'handler'])
+            ->assertUnprocessable();
+
+        $as()->postJson("/api/connections/{$this->lineB->id}/duplicate")
+            ->assertCreated()->assertJsonPath('data.contact_visibility', 'handler');
+    });
+});
+
 test('a campaign goes out only from a connection they have, to contacts they see', function () {
     Queue::fake();
     $mine = CrmFixtures::contact($this->lineA, '5511900000001', 'Ana');

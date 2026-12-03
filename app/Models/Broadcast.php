@@ -94,8 +94,10 @@ class Broadcast extends Model
 
     /**
      * The campaigns this user may see. A campaign is a list of people, so
-     * somebody who does not see every contact sees the ones sent from their
-     * connections and the ones they created.
+     * somebody who does not see every contact sees the ones they created and
+     * the ones sent from their connections whose contacts the whole team
+     * sees — on a number where each attendant sees only their own customers,
+     * a colleague's recipient list is a list of the colleague's customers.
      *
      * Seeing one, and pausing or cancelling it, is this scope. Sending from it
      * is sendableBy().
@@ -106,7 +108,7 @@ class Broadcast extends Model
             ->where('broadcasts.tenant_id', $user->tenant_id)
             ->when(! ContactAccess::seesAll($user), fn (Builder $q) => $q->where(fn (Builder $w) => $w
                 ->where('broadcasts.created_by', $user->id)
-                ->orWhereIn('broadcasts.connection_id', $user->accessibleConnectionIds())));
+                ->orWhereIn('broadcasts.connection_id', ContactAccess::teamConnectionIds($user))));
     }
 
     /**

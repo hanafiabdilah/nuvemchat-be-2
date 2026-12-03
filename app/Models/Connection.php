@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\Connection\Channel;
+use App\Enums\Connection\ContactVisibility;
 use App\Enums\Connection\HumanAvailability;
 use App\Enums\Connection\Status;
 use App\Enums\Connection\SyncStatus;
@@ -43,11 +44,13 @@ class Connection extends Model
         'service_hours',
         'human_availability',
         'ai_suggest_agent_id',
+        'contact_visibility',
     ];
 
     protected $casts = [
         'call_recording' => 'boolean',
         'channel' => Channel::class,
+        'contact_visibility' => ContactVisibility::class,
         'status' => Status::class,
         // Not 'array', and not 'encrypted:array' either — the secret
         // values inside are encrypted while the identity keys stay queryable.

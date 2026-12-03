@@ -6,6 +6,7 @@ use App\Enums\Billing\Addon;
 use App\Enums\Billing\Quota;
 use App\Services\Billing\SubscriptionAddons;
 use App\Enums\Connection\Channel;
+use App\Enums\Connection\ContactVisibility;
 use App\Enums\Connection\HumanAvailability;
 use App\Enums\Connection\Status as ConnectionStatus;
 use App\Enums\Connection\SyncStatus;
@@ -188,6 +189,7 @@ class ConnectionController extends Controller
             'service_hours' => $connection->service_hours,
             'human_availability' => $connection->humanAvailability()->value,
             'ai_suggest_agent_id' => $connection->ai_suggest_agent_id,
+            'contact_visibility' => ($connection->contact_visibility ?? ContactVisibility::Team)->value,
         ]);
 
         return response()->json([
@@ -603,6 +605,14 @@ class ConnectionController extends Controller
                 'string',
                 'min:'.ExternalAutomationReply::MIN_PREFIX_LENGTH,
                 'max:'.ExternalAutomationReply::MAX_PREFIX_LENGTH,
+            ],
+            // Who on this number sees its contacts (ContactAccess). E-mail is
+            // a shared inbox where nobody is assigned a conversation, so
+            // "the ones you handled" would be nobody's.
+            'contact_visibility' => [
+                'sometimes',
+                Rule::enum(ContactVisibility::class),
+                Rule::prohibitedIf($connection->channel === Channel::Email),
             ],
         ]);
 

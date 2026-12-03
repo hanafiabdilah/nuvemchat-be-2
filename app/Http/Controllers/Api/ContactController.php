@@ -3,10 +3,12 @@
 namespace App\Http\Controllers\Api;
 
 use App\Enums\Connection\Channel;
+use App\Enums\Connection\ContactVisibility;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\ContactResource;
 use App\Models\Connection;
 use App\Models\Contact;
+use App\Models\Customer;
 use App\Services\Access\ContactAccess;
 use App\Services\Contact\ContactService;
 use App\Services\Contact\ContactTags;
@@ -129,6 +131,16 @@ class ContactController extends Controller
         try {
             $contactService = new ContactService;
             $contact = $contactService->addContact($connection, $validated);
+
+            // On a number where each attendant sees only their own customers,
+            // somebody who adds a contact would lose it the moment it was
+            // saved, before any conversation made it theirs.
+            if ($connection->contact_visibility === ContactVisibility::Handler && ! ContactAccess::seesAll($request->user())) {
+                Customer::query()
+                    ->whereKey($contact->fresh()->customer_id)
+                    ->whereNull('owner_user_id')
+                    ->update(['owner_user_id' => $request->user()->id]);
+            }
 
             return new ContactResource($contact);
         } catch (ValidationException $e) {

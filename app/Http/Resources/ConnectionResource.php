@@ -81,6 +81,9 @@ class ConnectionResource extends JsonResource
             // What decides whether a customer can be handed to a person here:
             // the service hours, or an agent being online.
             'human_availability' => $this->humanAvailability()->value,
+            // Who on this number sees its contacts in the contact book and the
+            // CRM: the whole team, or each attendant the customers they handled.
+            'contact_visibility' => ($this->contact_visibility ?? \App\Enums\Connection\ContactVisibility::Team)->value,
             // Button-id prefixes owned by another system on this number: their
             // taps are kept in the history but run no flow and open no queue
             // thread (ExternalAutomationReply).

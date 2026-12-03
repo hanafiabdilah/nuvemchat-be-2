@@ -2,6 +2,7 @@
 
 namespace App\Services\Access;
 
+use App\Enums\Connection\ContactVisibility;
 use App\Models\Connection;
 use App\Models\User;
 use Illuminate\Contracts\Database\Query\Builder as BuilderContract;
@@ -11,13 +12,22 @@ use Illuminate\Database\Query\Builder;
  * Who may see a contact, and everything the CRM keeps about them: the one
  * definition behind every `visibleTo()` scope of the contact book and the CRM.
  *
- * A person sees a customer when either is true:
- *  - the customer is on a connection they may open: one of their contacts
+ * A person sees a customer when any of these is true:
+ *  - the customer is on a connection they may open whose contacts are the
+ *    team's (ContactVisibility::Team, the default): one of their contacts
  *    belongs to it (contact_connections), or they were imported into it
- *    (customer_connections); or
- *  - they are the person in charge of the customer. That half is what keeps an
- *    customer imported without a connection, who has no conversation to take
- *    one from, on the screen of whoever looks after them.
+ *    (customer_connections);
+ *  - on a connection they may open whose contacts are each attendant's
+ *    (ContactVisibility::Handler — one number shared by several people), they
+ *    are the attendant of one of the customer's conversations there. Read from
+ *    `conversations.user_id`, so nothing in the inbox writes anything for it:
+ *    whoever accepts, takes over or is transferred a conversation simply is
+ *    its attendant. A transfer therefore moves the customer to the new
+ *    attendant, unless the previous one has another conversation of theirs
+ *    or is in charge of them;
+ *  - they are the person in charge of the customer. That keeps a customer
+ *    with no conversation (an import) on the screen of whoever looks after
+ *    them.
  *
  * Both halves at once, on purpose: a customer of Ana's who writes to Bruno's
  * number is seen by the two of them. Bruno is answering them, and Ana still
@@ -45,9 +55,22 @@ final class ContactAccess
      */
     public static function customers(BuilderContract $query, User $user, string $table = 'customers'): void
     {
-        $query->where(fn ($q) => $q
-            ->where("{$table}.owner_user_id", $user->id)
-            ->orWhere(fn ($on) => self::onAnyConnection($on, $table, self::connectionIds($user))));
+        ['team' => $team, 'handler' => $handled] = self::split($user);
+
+        $query->where(function ($q) use ($table, $user, $team, $handled) {
+            $q->where("{$table}.owner_user_id", $user->id)
+                ->orWhere(fn ($on) => self::onAnyConnection($on, $table, $team));
+
+            if ($handled !== []) {
+                $q->orWhereExists(fn (Builder $exists) => $exists
+                    ->selectRaw('1')
+                    ->from('contacts as handled_contacts')
+                    ->join('conversations as handled', 'handled.contact_id', '=', 'handled_contacts.id')
+                    ->whereColumn('handled_contacts.customer_id', "{$table}.id")
+                    ->where('handled.user_id', $user->id)
+                    ->whereIn('handled.connection_id', $handled));
+            }
+        });
     }
 
     /**
@@ -78,12 +101,29 @@ final class ContactAccess
      */
     public static function contacts(BuilderContract $query, User $user): void
     {
+        ['team' => $team, 'handler' => $handled] = self::split($user);
+
         $query->where(fn ($q) => $q
             ->whereExists(fn (Builder $exists) => $exists
                 ->selectRaw('1')
                 ->from('contact_connections as own_links')
                 ->whereColumn('own_links.contact_id', 'contacts.id')
-                ->whereIn('own_links.connection_id', self::connectionIds($user)))
+                ->whereIn('own_links.connection_id', $team))
+            // A group is a chat, not somebody's customer: seen on any
+            // connection the person may open, whatever its setting.
+            ->orWhere(fn ($group) => $group
+                ->where('contacts.is_group', true)
+                ->whereExists(fn (Builder $exists) => $exists
+                    ->selectRaw('1')
+                    ->from('contact_connections as group_links')
+                    ->whereColumn('group_links.contact_id', 'contacts.id')
+                    ->whereIn('group_links.connection_id', self::connectionIds($user))))
+            ->when($handled !== [], fn ($handledQuery) => $handledQuery->orWhereExists(fn (Builder $exists) => $exists
+                ->selectRaw('1')
+                ->from('conversations as handled')
+                ->whereColumn('handled.contact_id', 'contacts.id')
+                ->where('handled.user_id', $user->id)
+                ->whereIn('handled.connection_id', $handled)))
             ->orWhereExists(fn (Builder $exists) => self::customers(
                 $exists->selectRaw('1')
                     ->from('customers as access_customers')
@@ -197,5 +237,51 @@ final class ContactAccess
     private static function connectionIds(User $user): array
     {
         return $user->accessibleConnectionIds();
+    }
+
+    /**
+     * The connections they may open, split by who sees their contacts.
+     *
+     * Read every time rather than remembered: a queue worker keeps a user
+     * object for many jobs, and a setting changed in the meantime must apply
+     * to the next one. It is one lookup by primary key over a handful of ids.
+     *
+     * @return array{team: array<int, int>, handler: array<int, int>}
+     */
+    private static function split(User $user): array
+    {
+        $ids = self::connectionIds($user);
+        $handler = $ids === [] ? [] : Connection::query()
+            ->whereIn('id', $ids)
+            ->where('contact_visibility', ContactVisibility::Handler->value)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        return [
+            'team' => array_values(array_diff($ids, $handler)),
+            'handler' => $handler,
+        ];
+    }
+
+    /**
+     * Their connections whose contacts the whole team sees.
+     *
+     * @return array<int, int>
+     */
+    public static function teamConnectionIds(User $user): array
+    {
+        return self::split($user)['team'];
+    }
+
+    /**
+     * Their connections where each attendant sees only the customers they
+     * handled.
+     *
+     * @return array<int, int>
+     */
+    public static function handledConnectionIds(User $user): array
+    {
+        return self::split($user)['handler'];
     }
 }
