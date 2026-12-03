@@ -81,7 +81,9 @@ class ConversationAnalyzer
                 return;
             }
 
-            AnalyzeConversationInsight::dispatch($conversation->id)->delay(now()->addSeconds(self::DELAY_SECONDS));
+            AnalyzeConversationInsight::dispatch($conversation->id)
+                ->onQueue(config('insights.queue'))
+                ->delay(now()->addSeconds(self::DELAY_SECONDS));
         } catch (\Throwable $e) {
             Log::warning('ConversationAnalyzer: could not queue the analysis', [
                 'conversation_id' => $conversation->id,

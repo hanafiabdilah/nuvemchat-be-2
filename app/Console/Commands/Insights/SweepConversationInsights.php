@@ -72,7 +72,7 @@ class SweepConversationInsights extends Command
                     ->pluck('conversations.id');
 
                 foreach ($ids as $id) {
-                    AnalyzeConversationInsight::dispatch((int) $id);
+                    AnalyzeConversationInsight::dispatch((int) $id)->onQueue(config('insights.queue'));
                     $queued++;
                 }
             });
