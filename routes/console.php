@@ -267,10 +267,11 @@ Schedule::command('incidents:tick')
     ->onFailure(fn () => logger()->error('Incident tick failed'));
 
 // AI reports: queue the resolved conversations the observer did not (bulk
-// resolutions, a worker that died, a balance that was empty at the time).
-// Only workspaces with the reports on, only the last two days.
+// resolutions, a worker that died, a balance that was empty at the time),
+// and revive "Analisar agora" runs whose worker died mid-reading. Every ten
+// minutes: a stuck run is somebody waiting on a progress bar.
 Schedule::command('insights:sweep')
-    ->hourlyAt(20)
+    ->everyTenMinutes()
     ->withoutOverlapping(30)
     ->onFailure(fn () => logger()->error('Insights sweep failed'));
 

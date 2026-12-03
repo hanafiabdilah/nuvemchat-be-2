@@ -2,7 +2,6 @@
 
 namespace App\Services\Insights;
 
-use App\Enums\Insights\Intent;
 use App\Enums\Insights\Outcome;
 use App\Enums\Insights\ServiceArea;
 use App\Models\Contact;
@@ -62,7 +61,7 @@ class InsightReports
         $totals = (clone $this->insights())
             ->selectRaw(implode(', ', [
                 'COUNT(*) as analyzed',
-                "SUM(CASE WHEN intent = 'purchase' THEN 1 ELSE 0 END) as opportunities",
+                "SUM(CASE WHEN outcome IN ('won', 'lost', 'open') THEN 1 ELSE 0 END) as opportunities",
                 "SUM(CASE WHEN outcome = 'won' THEN 1 ELSE 0 END) as won",
                 "SUM(CASE WHEN outcome = 'lost' THEN 1 ELSE 0 END) as lost",
                 "SUM(CASE WHEN outcome = 'open' THEN 1 ELSE 0 END) as open",
@@ -145,7 +144,7 @@ class InsightReports
                 'conversation_insight_agents.user_id',
                 'COUNT(*) as conversations',
                 'AVG(conversation_insight_agents.score) as avg_score',
-                "SUM(CASE WHEN conversation_insights.intent = 'purchase' THEN 1 ELSE 0 END) as opportunities",
+                "SUM(CASE WHEN conversation_insights.outcome IN ('won', 'lost', 'open') THEN 1 ELSE 0 END) as opportunities",
                 "SUM(CASE WHEN conversation_insights.outcome = 'won' THEN 1 ELSE 0 END) as won",
                 "SUM(CASE WHEN conversation_insights.outcome = 'lost' THEN 1 ELSE 0 END) as lost",
                 "SUM(CASE WHEN conversation_insights.outcome = 'lost' THEN COALESCE(conversation_insights.estimated_value_cents, 0) ELSE 0 END) as lost_value",
@@ -239,7 +238,7 @@ class InsightReports
         $summary = collect($this->agents())->firstWhere('user_id', $userId);
 
         $rows = ConversationInsightAgent::query()
-            ->with(['insight:id,conversation_id,contact_id,intent,outcome,summary,resolved_at', 'insight.contact:id,name'])
+            ->with(['insight:id,conversation_id,contact_id,conversation_type,outcome,summary,resolved_at', 'insight.contact:id,name'])
             ->whereIn('conversation_insight_id', (clone $this->insights())->select('conversation_insights.id'))
             ->where('user_id', $userId)
             ->orderByDesc('resolved_at')
@@ -270,7 +269,6 @@ class InsightReports
     public function opportunities(string $outcome, int $page, int $perPage = 20): array
     {
         $query = (clone $this->insights())
-            ->where('intent', Intent::Purchase->value)
             ->where('outcome', $outcome);
 
         $total = (clone $query)->count();
@@ -293,6 +291,7 @@ class InsightReports
                 'lost_reason' => $row->lost_reason?->value,
                 'lost_reason_detail' => $row->lost_reason_detail,
                 'summary' => $row->summary,
+                'suggested_follow_up' => $row->suggested_follow_up,
                 'resolved_at' => $row->resolved_at?->toIso8601String(),
             ])->values()->all(),
             'total' => $total,
@@ -373,7 +372,7 @@ class InsightReports
             ->whereIn('conversation_id', $readable)
             ->orderByDesc('resolved_at')
             ->limit(5)
-            ->get(['conversation_id', 'intent', 'outcome', 'summary', 'resolved_at']);
+            ->get(['conversation_id', 'conversation_type', 'outcome', 'summary', 'resolved_at']);
 
         return [
             'contact_id' => $contact->id,
@@ -387,7 +386,7 @@ class InsightReports
             ],
             'recent' => $recent->map(fn (ConversationInsight $row) => [
                 'conversation_id' => $row->conversation_id,
-                'intent' => $row->intent?->value,
+                'conversation_type' => $row->conversation_type?->value,
                 'outcome' => $row->outcome?->value,
                 'summary' => $row->summary,
                 'resolved_at' => $row->resolved_at?->toIso8601String(),

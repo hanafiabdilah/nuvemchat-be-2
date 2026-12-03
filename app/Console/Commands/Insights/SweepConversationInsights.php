@@ -7,6 +7,7 @@ use App\Enums\Conversation\Status;
 use App\Enums\Conversation\Type;
 use App\Jobs\AnalyzeConversationInsight;
 use App\Models\InsightSetting;
+use App\Services\Insights\InsightAuditService;
 use App\Support\Heartbeat;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
@@ -30,9 +31,12 @@ class SweepConversationInsights extends Command
 
     protected $description = 'Queue the AI-report analysis of recently resolved conversations that were never read';
 
-    public function handle(): int
+    public function handle(InsightAuditService $audits): int
     {
         Heartbeat::ping('insights:sweep');
+
+        // "Analisar agora" runs whose worker died mid-reading carry on.
+        $audits->recoverStuck();
 
         $since = now()->subHours(max(1, (int) $this->option('hours')));
         $limit = max(1, (int) $this->option('limit'));
@@ -41,6 +45,7 @@ class SweepConversationInsights extends Command
         InsightSetting::query()
             ->where('enabled', true)
             ->whereNotNull('ai_hub_provider_credential_id')
+            ->whereNotNull('business_description')
             ->each(function (InsightSetting $setting) use ($since, $limit, &$queued) {
                 // Never before the switch was turned on — see the class note.
                 $from = $setting->enabled_at && $setting->enabled_at->greaterThan($since)
@@ -56,6 +61,12 @@ class SweepConversationInsights extends Command
                     ->where('conversations.status', Status::Resolved->value)
                     ->where('conversations.resolved_at', '>=', $from)
                     ->whereNull('conversation_insights.id')
+                    // A thread the customer never wrote in is never read;
+                    // without this it would be queued again every run.
+                    ->whereExists(fn ($q) => $q->select(DB::raw(1))
+                        ->from('messages')
+                        ->whereColumn('messages.conversation_id', 'conversations.id')
+                        ->where('messages.sender_type', 'incoming'))
                     ->orderBy('conversations.resolved_at')
                     ->limit($limit)
                     ->pluck('conversations.id');

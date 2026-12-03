@@ -24,6 +24,8 @@ class InsightSetting extends Model
         'hub_agent_id',
         'agent_external_id',
         'agent_hash',
+        'knowledge_hash',
+        'knowledge_ids',
         'business_description',
         'average_ticket_cents',
         'sale_definition',
@@ -34,6 +36,7 @@ class InsightSetting extends Model
         'enabled' => 'boolean',
         'enabled_at' => 'datetime',
         'average_ticket_cents' => 'integer',
+        'knowledge_ids' => 'array',
     ];
 
     public function tenant(): BelongsTo

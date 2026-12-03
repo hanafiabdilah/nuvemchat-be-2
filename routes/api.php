@@ -367,6 +367,14 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
             Route::get('/agents/{userId}', [InsightController::class, 'agent'])->whereNumber('userId')->middleware('permission:insights.view')->name('agent');
             Route::get('/contacts/{contactId}', [InsightController::class, 'contact'])->whereNumber('contactId')->middleware('permission:insights.view')->name('contact');
 
+            // "Analisar agora": a run over a chosen period. Preview spends
+            // nothing; Start spends the workspace's AI key, so it is manage.
+            Route::post('/audits/preview', [InsightController::class, 'auditPreview'])->middleware(['permission:insights.manage', 'throttle:30,1,insights-preview'])->name('audits.preview');
+            Route::post('/audits', [InsightController::class, 'auditStart'])->middleware(['permission:insights.manage', 'throttle:10,1,insights-audit'])->name('audits.store');
+            Route::get('/audits', [InsightController::class, 'audits'])->middleware('permission:insights.view')->name('audits.index');
+            Route::get('/audits/{id}', [InsightController::class, 'audit'])->whereNumber('id')->middleware('permission:insights.view')->name('audits.show');
+            Route::post('/audits/{id}/cancel', [InsightController::class, 'auditCancel'])->whereNumber('id')->middleware('permission:insights.manage')->name('audits.cancel');
+
             Route::get('/summaries', [InsightController::class, 'summaries'])->middleware('permission:insights.view')->name('summaries');
             // One paid AI run per press.
             Route::post('/summaries', [InsightController::class, 'createSummary'])->middleware(['permission:insights.view', 'throttle:10,1,insights-summary'])->name('summaries.store');

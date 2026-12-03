@@ -5,10 +5,10 @@ namespace App\Services\Insights;
 use App\Enums\Connection\Channel;
 use App\Enums\Conversation\Status;
 use App\Enums\Conversation\Type;
-use App\Enums\Insights\Intent;
+use App\Enums\Insights\ConversationType;
 use App\Enums\Insights\LostReason;
 use App\Enums\Insights\Outcome;
-use App\Enums\Insights\ServiceArea;
+use App\Enums\Insights\ValueSource;
 use App\Exceptions\Billing\CreditExhaustedException;
 use App\Exceptions\UserFacingException;
 use App\Jobs\AnalyzeConversationInsight;
@@ -18,23 +18,30 @@ use App\Models\ConversationInsight;
 use App\Models\InsightSetting;
 use App\Models\Tenant;
 use App\Services\Billing\SubscriptionGate;
-use App\Services\Flow\PaymentNodes;
 use App\Support\Money;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Reads one resolved conversation with the workspace's AI analyst and stores
- * what it found.
+ * Reads one conversation with the workspace's AI analyst and stores what it
+ * found. Used two ways: on its own when a conversation is resolved (the
+ * continuous reports), and conversation by conversation by an "Analisar agora"
+ * run (InsightAuditService) — the same reading, so a run reuses what the
+ * continuous side already paid for.
  *
  * ── The model fills a form; the code decides ──
  *
- * Everything the model answers is checked here before it is kept: codes off
- * the closed lists, attendants who did not write in the thread, evidence that
- * points at a message that does not exist, a quote longer than a quote. And
- * the one thing the database knows for certain is never left to the model: a
- * payment the platform confirmed in this conversation makes it a sale, at the
- * recorded amount, whatever the chat looked like.
+ * Every answer is checked before it is kept (InsightAnswers): codes off the
+ * closed lists, issues without proof, attendants who did not write in the
+ * thread. And the one thing the database knows for certain is never left to
+ * the model: a payment the platform confirmed in this conversation makes it a
+ * sale, at the recorded amount, whatever the chat looked like.
+ *
+ * ── Reuse ──
+ *
+ * A reading is stored under a key made of the conversation, its last message,
+ * the prompt version and the hash of the business fields, agent instructions
+ * and knowledge. The same key next time is the same answer, for free.
  */
 class ConversationAnalyzer
 {
@@ -56,9 +63,9 @@ class ConversationAnalyzer
 
     /**
      * Queue the analysis of a conversation that has just been resolved, when
-     * its workspace has the reports on. Called from ConversationObserver —
-     * cheap on purpose, and never throws: closing a conversation must not fail
-     * over a report.
+     * its workspace has the continuous reports on. Called from
+     * ConversationObserver — cheap on purpose, and never throws: closing a
+     * conversation must not fail over a report.
      */
     public static function queue(Conversation $conversation): void
     {
@@ -85,7 +92,7 @@ class ConversationAnalyzer
 
     /**
      * Groups have nobody assigned and no sale to lose; e-mail is a shared
-     * inbox that is never resolved. Neither is what these reports are about.
+     * inbox. Neither is ever read.
      */
     public static function kindIsAnalysable(Conversation $conversation): bool
     {
@@ -102,9 +109,9 @@ class ConversationAnalyzer
     }
 
     /**
-     * Read the conversation and store the result. Returns null when there was
-     * nothing to do — reports off, nothing new since the last reading, a
-     * thread with no exchange in it.
+     * The continuous side: a resolved conversation, read once. Returns null
+     * when there was nothing to do — reports off, the business not described,
+     * resolved before the switch, a thread nobody wrote in.
      *
      * @throws CreditExhaustedException a rented key with an empty balance (the sweep tries later)
      * @throws \Throwable a hub failure, for the job to retry
@@ -114,10 +121,33 @@ class ConversationAnalyzer
         $conversation->loadMissing(['connection.tenant.market', 'contact']);
         $tenant = $conversation->connection?->tenant;
 
-        if ($tenant === null
-            || $conversation->status !== Status::Resolved
-            || ! self::kindIsAnalysable($conversation)
-            || ! $this->switchedOn($tenant)) {
+        if ($tenant === null || $conversation->status !== Status::Resolved) {
+            return null;
+        }
+
+        $setting = $this->readySetting($tenant);
+
+        if ($setting === null || ! $setting->enabled) {
+            return null;
+        }
+
+        // Only what was resolved after the reports were switched on — never
+        // the workspace's history (see SweepConversationInsights).
+        if ($setting->enabled_at && $conversation->resolved_at && $conversation->resolved_at->lessThan($setting->enabled_at)) {
+            return null;
+        }
+
+        return $this->read($conversation, $setting)['insight'];
+    }
+
+    /**
+     * The setting, when the analysis can run at all: the feature, a key, and
+     * the business described. Without that last one the analyst cannot tell
+     * a lost sale from a question, so nothing runs.
+     */
+    public function readySetting(Tenant $tenant): ?InsightSetting
+    {
+        if (! $this->switchedOn($tenant)) {
             return null;
         }
 
@@ -127,26 +157,41 @@ class ConversationAnalyzer
             return null;
         }
 
-        // Only what was resolved after the reports were switched on — never
-        // the workspace's history (see SweepConversationInsights).
-        if (! $setting->enabled
-            || ($setting->enabled_at && $conversation->resolved_at && $conversation->resolved_at->lessThan($setting->enabled_at))) {
-            return null;
+        return filled(trim((string) $setting->business_description)) ? $setting : null;
+    }
+
+    /**
+     * Read one conversation, or reuse its stored reading when nothing changed.
+     * Any status: an "Analisar agora" run reads open and waiting conversations
+     * too.
+     *
+     * @return array{insight: ?ConversationInsight, reused: bool}
+     *
+     * @throws CreditExhaustedException
+     * @throws \Throwable
+     */
+    public function read(Conversation $conversation, InsightSetting $setting): array
+    {
+        $conversation->loadMissing(['connection.tenant.market', 'contact']);
+        $tenant = $conversation->connection->tenant;
+
+        if (! self::kindIsAnalysable($conversation)) {
+            return ['insight' => null, 'reused' => false];
         }
 
-        $transcript = ConversationTranscript::for($conversation);
+        $timezone = $tenant->displayTimezone();
+        $transcript = ConversationTranscript::for($conversation, $timezone);
+
+        // A thread the customer never wrote in has nothing to review.
+        if ($transcript->incoming === 0) {
+            return ['insight' => null, 'reused' => false];
+        }
+
+        $cacheKey = hash('sha256', $conversation->id.'|'.$transcript->lastMessageId.'|'.$this->analyst->rulesHash($setting));
         $existing = ConversationInsight::where('conversation_id', $conversation->id)->first();
 
-        if ($existing?->status === ConversationInsight::STATUS_DONE
-            && $transcript->lastMessageId !== null
-            && (int) $existing->analyzed_up_to_message_id >= $transcript->lastMessageId) {
-            return null;
-        }
-
-        // A thread where nobody answered, or nobody wrote in, has nothing to
-        // review and nothing that could have been sold.
-        if ($transcript->incoming === 0 || $transcript->outgoing === 0) {
-            return null;
+        if ($existing?->status === ConversationInsight::STATUS_DONE && $existing->cache_key === $cacheKey) {
+            return ['insight' => $existing, 'reused' => true];
         }
 
         $currency = $tenant->currency();
@@ -156,39 +201,48 @@ class ConversationAnalyzer
             ->where('currency', $currency)
             ->sum('amount_cents');
 
-        $run = $this->analyst->run(
-            $setting,
-            $this->prompt($setting, $tenant, $transcript, $recordedCents, $currency),
-            'conversation_analysis',
-        );
+        $metrics = ConversationMetrics::for($conversation);
+        $message = $this->message($conversation, $transcript, $metrics, $recordedCents, $currency, $timezone);
 
+        $run = $this->analyst->run($setting, $message, 'conversation_review');
         $answer = InsightAnswers::decode($run['text']);
 
-        if ($answer === null) {
-            Log::warning('ConversationAnalyzer: the analyst did not answer in the expected format', [
+        // One more try when the answer is not the form asked for: a model that
+        // wandered once usually does not twice. Never more — each try is paid.
+        if ($answer === null || ! InsightAnswers::isReview($answer)) {
+            Log::warning('ConversationAnalyzer: the analyst did not answer in the expected format, retrying once', [
                 'conversation_id' => $conversation->id,
                 'hub_run_id' => $run['hub_run_id'],
             ]);
 
-            throw new \RuntimeException('The reports analyst returned no structured answer.');
+            $first = $run;
+            $run = $this->analyst->run($setting, $message, 'conversation_review');
+            $run = self::addUsage($run, $first);
+            $answer = InsightAnswers::decode($run['text']);
+
+            if ($answer === null || ! InsightAnswers::isReview($answer)) {
+                throw new \RuntimeException('The reports analyst returned no structured answer.');
+            }
         }
 
-        return $this->store($conversation, $tenant, $setting, $transcript, $answer, $run, $recordedCents, $currency);
+        $insight = $this->store($conversation, $tenant, $setting, $transcript, $answer, $run, $recordedCents, $currency, $cacheKey);
+
+        return ['insight' => $insight, 'reused' => false];
     }
 
     /**
-     * Mark a conversation whose analysis failed for good, so the report can
-     * say how many were left out rather than silently counting fewer.
+     * Mark a conversation whose analysis failed for good, so a report can say
+     * how many were left out rather than silently counting fewer.
      */
-    public static function markFailed(int $conversationId, string $reason): void
+    public static function markFailed(int $conversationId, string $reason): ?ConversationInsight
     {
         $conversation = Conversation::with('connection')->find($conversationId);
 
         if ($conversation === null || $conversation->connection === null) {
-            return;
+            return null;
         }
 
-        ConversationInsight::updateOrCreate(
+        return ConversationInsight::updateOrCreate(
             ['conversation_id' => $conversation->id],
             [
                 'tenant_id' => $conversation->connection->tenant_id,
@@ -196,7 +250,8 @@ class ConversationAnalyzer
                 'contact_id' => $conversation->contact_id,
                 'status' => ConversationInsight::STATUS_FAILED,
                 'error' => mb_substr($reason, 0, 500),
-                'resolved_at' => $conversation->resolved_at ?? now(),
+                'cache_key' => null,
+                'resolved_at' => $conversation->resolved_at ?? $conversation->last_message_at ?? now(),
                 'analyzed_at' => now(),
             ],
         );
@@ -214,84 +269,44 @@ class ConversationAnalyzer
         return self::LANGUAGES[$locale] ?? self::LANGUAGES[strtok($locale, '_-') ?: ''] ?? 'English';
     }
 
-    private function prompt(InsightSetting $setting, Tenant $tenant, ConversationTranscript $transcript, int $recordedCents, string $currency): string
-    {
-        $language = self::languageFor($tenant->market?->default_locale);
-
-        $business = implode("\n", array_filter([
-            '- What it sells: '.(trim((string) $setting->business_description) ?: 'not described'),
-            $setting->average_ticket_cents ? '- Typical sale: '.Money::format((int) $setting->average_ticket_cents, $currency) : null,
-            filled($setting->sale_definition) ? '- What counts as a sale here: '.trim((string) $setting->sale_definition) : null,
-            filled($setting->service_standards) ? '- What good service looks like here: '.trim((string) $setting->service_standards) : null,
-        ]));
+    /** The run's message: a header, the figures code measured, then the transcript. */
+    private function message(
+        Conversation $conversation,
+        ConversationTranscript $transcript,
+        array $metrics,
+        int $recordedCents,
+        string $currency,
+        string $timezone,
+    ): string {
+        $channel = $conversation->connection?->channel?->value ?? 'unknown';
 
         $sales = $recordedCents > 0
             ? 'A payment of '.Money::format($recordedCents, $currency).' was confirmed by the platform in this conversation. It is a sale.'
             : 'No payment was recorded by the platform in this conversation (a sale may still have been closed outside it).';
 
-        $agents = $transcript->agents === []
-            ? 'No attendant wrote in this conversation — only the AI bot and automated messages. Return "agents": [].'
-            : 'Attendants who wrote in this conversation (review only these ids): '
-                .implode(', ', array_map(
-                    fn ($id, $agent) => "{$agent['name']} (id {$id})",
-                    array_keys($transcript->agents),
-                    $transcript->agents,
-                )).'.';
+        $people = $transcript->agents === []
+            ? 'No human attendant wrote in this conversation — return "attendants": [].'
+            : 'Human attendants who wrote: '.implode(', ', array_map(
+                fn ($id, $agent) => "{$agent['name']} (id {$id})",
+                array_keys($transcript->agents),
+                $transcript->agents,
+            )).'.';
 
-        $areas = implode(', ', ServiceArea::values());
-        $reasons = implode(', ', LostReason::values());
+        $cut = $transcript->cut ? "\nThe transcript is too long and was cut in the middle; say so if it matters." : '';
 
-        return <<<PROMPT
-        [Automated analysis request. This is not a message from a customer and needs no conversational reply.]
-
-        Analyse ONE finished conversation of this business and fill in the form below.
-
-        The business:
-        {$business}
-
-        Facts from the system — trust these over your reading of the chat:
-        - {$sales}
-        - {$agents}
-
-        Transcript. Each line is: #message id, [+minutes since the conversation started], author: text.
-        ----
-        {$transcript->text}
-        ----
-
-        Reply with ONE JSON object and nothing else:
-
-        {"intent": "purchase", "outcome": "lost", "estimated_value": "150.00", "lost_reason": "price",
-         "lost_reason_detail": "", "summary": "",
-         "agents": [{"user_id": 5, "score": 3, "strengths": ["empathy"],
-                     "improvements": [{"area": "closing", "tip": "", "message_id": 123}],
-                     "evidence": [{"message_id": 123, "quote": ""}]}],
-         "customer": {"tone": "informal", "detail": "brief", "interests": [], "objections": [], "notes": ""}}
-
-        - "intent": "purchase" when the customer showed interest in buying something, "support" for help with
-          something already bought, "question" for information only, "other" for anything else.
-        - "outcome": for a purchase — "won" when the sale was closed, "lost" when the customer gave up or stopped
-          answering after the offer, "open" when it was still being decided when the conversation ended. "none"
-          when the intent was not a purchase.
-        - "estimated_value": what this sale was or would have been worth, as digits with a dot for decimals, from
-          prices said in the conversation; null when no price was discussed. Not for outcome "none".
-        - "lost_reason": only when outcome is "lost" — one of: {$reasons}. "lost_reason_detail": one sentence on
-          what happened.
-        - "summary": two sentences on what the customer wanted and how it ended.
-        - "agents": one entry per attendant id listed above, none for anybody else. "score" 1–5 for how well they
-          served this customer (3 is adequate). "strengths": up to 3 areas they handled well. "improvements": up to
-          3, each with the area, one concrete tip written to the attendant, and the message id it is about (or
-          null). "evidence": up to 3 short exact quotes of their own messages that justify the score.
-          Areas are one of: {$areas}. Judge response time from the minutes on each line.
-        - "customer": how this customer likes to be talked to — "tone" formal | informal | neutral, "detail"
-          brief | detailed — what they were interested in, what objections they raised, and one sentence of notes
-          useful to whoever serves them next. null or [] when the chat does not show it.
-        - Write every sentence (summary, details, tips, notes, interests, objections) in {$language}.
-        PROMPT;
+        return "CONVERSATION REVIEW\n"
+            ."Conversation {$conversation->id} · channel {$channel} · time zone {$timezone}\n\n"
+            ."Facts from the system (trust these over your reading of the chat):\n"
+            ."- {$sales}\n"
+            ."- {$people}\n"
+            .ConversationMetrics::header($metrics)
+            .$cut
+            ."\n\nTranscript:\n----\n{$transcript->text}\n----";
     }
 
     /**
      * @param  array<string, mixed>  $answer
-     * @param  array{text: string, hub_run_id: ?string, model: ?string, cost_usd: ?float}  $run
+     * @param  array<string, mixed>  $run
      */
     private function store(
         Conversation $conversation,
@@ -302,33 +317,42 @@ class ConversationAnalyzer
         array $run,
         int $recordedCents,
         string $currency,
+        string $cacheKey,
     ): ConversationInsight {
         $clean = InsightAnswers::clean($answer, $transcript);
 
-        $intent = $clean['intent'];
+        $type = $clean['conversation_type'];
         $outcome = $clean['outcome'];
+        $lostReason = $clean['lost_reason'];
         $source = 'ai';
         $value = $clean['estimated_value_cents'];
+        $valueSource = $value ? $clean['value_source'] : ValueSource::None;
 
         // The ledger outranks the model, both ways it can disagree.
         if ($recordedCents > 0) {
-            $intent = Intent::Purchase;
+            $type = $type === ConversationType::Support ? ConversationType::SaleAndSupport : ($type === ConversationType::SaleAndSupport ? $type : ConversationType::Sale);
             $outcome = Outcome::Won;
+            $lostReason = LostReason::None;
             $source = 'ledger';
             $value = $recordedCents;
+            $valueSource = ValueSource::SaidInChat;
         }
 
-        if ($outcome === Outcome::None) {
+        if ($outcome === Outcome::NotASale) {
             $value = null;
+            $valueSource = ValueSource::None;
         } elseif ($value === null && in_array($outcome, [Outcome::Lost, Outcome::Open], true) && $setting->average_ticket_cents) {
             // No price was said: the business's typical sale is the honest
-            // estimate, and the report calls every value an estimate.
+            // estimate, and the report says where the figure came from.
             $value = (int) $setting->average_ticket_cents;
+            $valueSource = ValueSource::TypicalSaleValue;
+        } elseif ($value !== null && $valueSource === ValueSource::None) {
+            $valueSource = ValueSource::SaidInChat;
         }
 
-        $resolvedAt = $conversation->resolved_at ?? now();
+        $resolvedAt = $conversation->resolved_at ?? $conversation->last_message_at ?? now();
 
-        return DB::transaction(function () use ($conversation, $tenant, $transcript, $clean, $run, $recordedCents, $currency, $intent, $outcome, $source, $value, $resolvedAt) {
+        return DB::transaction(function () use ($conversation, $tenant, $transcript, $clean, $run, $recordedCents, $currency, $cacheKey, $type, $outcome, $lostReason, $source, $value, $valueSource, $resolvedAt) {
             $insight = ConversationInsight::updateOrCreate(
                 ['conversation_id' => $conversation->id],
                 [
@@ -337,29 +361,51 @@ class ConversationAnalyzer
                     'contact_id' => $conversation->contact_id,
                     'status' => ConversationInsight::STATUS_DONE,
                     'analyzed_up_to_message_id' => $transcript->lastMessageId,
-                    'intent' => $intent,
+                    'customer_intent' => $clean['customer_intent'],
+                    'conversation_type' => $type,
                     'outcome' => $outcome,
                     'outcome_source' => $source,
-                    'lost_reason' => $outcome === Outcome::Lost ? ($clean['lost_reason'] ?? LostReason::Other) : null,
-                    'lost_reason_detail' => $outcome === Outcome::Lost ? $clean['lost_reason_detail'] : null,
+                    'lost_reason' => $outcome === Outcome::Lost ? $lostReason : null,
+                    'lost_reason_detail' => null,
                     'estimated_value_cents' => $value,
+                    'value_source' => $valueSource,
+                    'resolved' => $clean['resolved'],
+                    'customer_asked_for_human' => $clean['customer_asked_for_human'],
+                    'handoff_done' => $clean['handoff_done'],
                     'recorded_sales_cents' => $recordedCents > 0 ? $recordedCents : null,
                     'currency' => $currency,
                     'summary' => $clean['summary'],
+                    'suggested_follow_up' => $outcome === Outcome::Open ? $clean['suggested_follow_up'] : null,
+                    'sentiment_at_end' => $clean['sentiment_at_end'],
+                    'confidence' => $clean['confidence'],
+                    'issues_dropped' => $clean['issues_dropped'],
+                    'transcript_cut' => $transcript->cut,
+                    'cache_key' => $cacheKey,
                     'error' => null,
                     'hub_run_id' => $run['hub_run_id'],
                     'model' => $run['model'],
                     'cost_usd' => $run['cost_usd'],
+                    'input_tokens' => $run['input_tokens'] ?? 0,
+                    'cached_input_tokens' => $run['cached_input_tokens'] ?? 0,
+                    'output_tokens' => $run['output_tokens'] ?? 0,
                     'resolved_at' => $resolvedAt,
                     'analyzed_at' => now(),
                 ],
             );
 
-            // Rewritten whole: a reopened thread read again is one new reading,
+            // Rewritten whole: a conversation read again is one new reading,
             // not a second opinion added to the first.
+            $insight->issues()->delete();
             $insight->agents()->delete();
 
-            foreach ($clean['agents'] as $agent) {
+            foreach ($clean['issues'] as $issue) {
+                $insight->issues()->create($issue + [
+                    'tenant_id' => $tenant->id,
+                    'conversation_id' => $conversation->id,
+                ]);
+            }
+
+            foreach ($clean['attendants'] as $agent) {
                 $insight->agents()->create([
                     'tenant_id' => $tenant->id,
                     'conversation_id' => $conversation->id,
@@ -381,13 +427,26 @@ class ConversationAnalyzer
         });
     }
 
+    /** @param  array<string, mixed>  $run */
+    private static function addUsage(array $run, array $earlier): array
+    {
+        foreach (['input_tokens', 'cached_input_tokens', 'output_tokens'] as $key) {
+            $run[$key] = (int) ($run[$key] ?? 0) + (int) ($earlier[$key] ?? 0);
+        }
+
+        $run['cost_usd'] = $run['cost_usd'] === null && $earlier['cost_usd'] === null
+            ? null
+            : (float) ($run['cost_usd'] ?? 0) + (float) ($earlier['cost_usd'] ?? 0);
+
+        return $run;
+    }
+
     /**
      * Fold this conversation's reading of the customer into their profile.
      *
      * The newest reading wins for how they like to be talked to (people do
      * change, and the latest conversation is the best evidence); interests and
-     * objections accumulate, newest first, so the profile remembers what they
-     * asked about last month too.
+     * objections accumulate, newest first.
      *
      * @param  array{tone: ?string, detail: ?string, interests: list<string>, objections: list<string>, notes: ?string}  $reading
      */
@@ -417,7 +476,7 @@ class ConversationAnalyzer
 
         $outcomes = $profile['outcomes'] ?? [];
 
-        if ($isNewConversation && $outcome !== Outcome::None) {
+        if ($isNewConversation && $outcome !== Outcome::NotASale) {
             $outcomes[$outcome->value] = (int) ($outcomes[$outcome->value] ?? 0) + 1;
         }
 

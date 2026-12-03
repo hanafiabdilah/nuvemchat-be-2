@@ -6,10 +6,14 @@ use App\Enums\Insights\Outcome;
 use App\Http\Controllers\Concerns\ChoosesWorkspaceAiKey;
 use App\Http\Controllers\Controller;
 use App\Models\Contact;
+use App\Models\Conversation;
+use App\Models\InsightAudit;
+use App\Models\InsightAuditConversation;
 use App\Models\InsightReport;
 use App\Models\InsightSetting;
 use App\Models\Tenant;
 use App\Services\Insights\InsightAnalyst;
+use App\Services\Insights\InsightAuditService;
 use App\Services\Insights\InsightReports;
 use App\Services\Insights\InsightSummaryWriter;
 use App\Services\Statistics\StatsScope;
@@ -63,7 +67,17 @@ class InsightController extends Controller
 
         if (($validated['enabled'] ?? false) && ! $setting->hasKey()) {
             throw ValidationException::withMessages([
-                'enabled' => 'Choose which AI key the reports should use before switching them on.',
+                'enabled' => __('insights.key_missing'),
+            ]);
+        }
+
+        $description = array_key_exists('business_description', $validated)
+            ? $validated['business_description']
+            : $setting->business_description;
+
+        if (($validated['enabled'] ?? $setting->enabled) && blank(trim((string) $description))) {
+            throw ValidationException::withMessages([
+                'business_description' => __('insights.enable_needs_business'),
             ]);
         }
 
@@ -108,6 +122,12 @@ class InsightController extends Controller
             'provider' => $hasKey ? $setting->providerCredential->provider : null,
             'model' => $hasKey ? $setting->model : null,
             'currency' => $tenant->currency(),
+            // The clock every period of "Analisar agora" is read in.
+            'timezone' => $tenant->displayTimezone(),
+            'limits' => [
+                'max_conversations' => (int) config('insights.max_conversations', 300),
+                'max_days' => (int) config('insights.max_days', 31),
+            ],
             'business' => [
                 'description' => $setting?->business_description,
                 'average_ticket_cents' => $setting?->average_ticket_cents,
@@ -130,6 +150,102 @@ class InsightController extends Controller
             $setting?->model,
             InsightAnalyst::DEFAULT_MODEL,
         );
+    }
+
+    // ─────────────────────────── Analisar agora ───────────────────────────
+
+    /**
+     * What a run would read and cost. Nothing is spent here — the brief's one
+     * hard rule about money: the person sees the number before pressing Start.
+     */
+    public function auditPreview(Request $request, InsightAuditService $audits): JsonResponse
+    {
+        $user = $request->user();
+
+        return response()->json(['data' => $audits->preview($user, $audits->criteria($user, $request->all()))]);
+    }
+
+    public function auditStart(Request $request, InsightAuditService $audits): JsonResponse
+    {
+        $user = $request->user();
+        $audit = $audits->start($user, $audits->criteria($user, $request->all()));
+
+        return response()->json(['data' => $this->auditSummary($audit->refresh())], 201);
+    }
+
+    /** Past runs: period, when, status, real cost — reopening one costs nothing. */
+    public function audits(Request $request): JsonResponse
+    {
+        $audits = InsightAudit::where('tenant_id', $request->user()->tenant_id)
+            ->with('user:id,name')
+            ->orderByDesc('created_at')
+            ->limit(30)
+            ->get();
+
+        return response()->json(['data' => $audits->map(fn (InsightAudit $audit) => $this->auditSummary($audit))->values()]);
+    }
+
+    public function audit(Request $request, int $id): JsonResponse
+    {
+        $audit = InsightAudit::where('tenant_id', $request->user()->tenant_id)->with('user:id,name')->findOrFail($id);
+
+        $rows = InsightAuditConversation::where('insight_audit_id', $audit->id)->get(['conversation_id', 'status', 'error']);
+
+        // Names for every conversation the report can cite, so a link reads
+        // "Ana Souza" rather than "#4812". Only the ones this person may read.
+        $conversations = Conversation::query()
+            ->readableBy($request->user())
+            ->whereIn('conversations.id', $rows->pluck('conversation_id'))
+            ->with(['contact:id,name', 'connection:id,name,channel'])
+            ->get(['conversations.id', 'conversations.contact_id', 'conversations.connection_id', 'conversations.status'])
+            ->mapWithKeys(fn (Conversation $conversation) => [$conversation->id => [
+                'contact' => $conversation->contact?->name,
+                'connection' => $conversation->connection?->name,
+                'channel' => $conversation->connection?->channel?->value,
+                'status' => $conversation->status?->value,
+            ]]);
+
+        return response()->json(['data' => $this->auditSummary($audit) + [
+            'metrics' => $audit->metrics,
+            'totals' => $audit->totals,
+            'report' => $audit->report,
+            'conversations' => $conversations,
+        ]]);
+    }
+
+    public function auditCancel(Request $request, int $id, InsightAuditService $audits): JsonResponse
+    {
+        $audit = InsightAudit::where('tenant_id', $request->user()->tenant_id)->findOrFail($id);
+        $audits->cancel($audit);
+
+        return response()->json(['data' => $this->auditSummary($audit->refresh())]);
+    }
+
+    /** @return array<string, mixed> */
+    private function auditSummary(InsightAudit $audit): array
+    {
+        return [
+            'id' => $audit->id,
+            'status' => $audit->status,
+            'period_from' => $audit->period_from?->copy()->setTimezone($audit->timezone)->format('Y-m-d\TH:i'),
+            'period_to' => $audit->period_to?->copy()->setTimezone($audit->timezone)->format('Y-m-d\TH:i'),
+            'timezone' => $audit->timezone,
+            'filters' => $audit->filters ?? [],
+            'to_read' => $audit->to_read,
+            'done' => $audit->done,
+            'reused' => $audit->reused,
+            'failed' => $audit->failed,
+            'cost_usd' => $audit->cost_usd,
+            'tokens' => [
+                'input' => $audit->input_tokens,
+                'cached_input' => $audit->cached_input_tokens,
+                'output' => $audit->output_tokens,
+            ],
+            'error' => $audit->error,
+            'created_by' => $audit->user?->name,
+            'created_at' => $audit->created_at?->toIso8601String(),
+            'finished_at' => $audit->finished_at?->toIso8601String(),
+        ];
     }
 
     // ───────────────────────────── Reports ──────────────────────────────
