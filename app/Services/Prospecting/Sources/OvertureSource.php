@@ -88,12 +88,16 @@ class OvertureSource
         $list = implode(',', array_map(fn (string $c) => "'".preg_replace('/[^a-z0-9_]/', '', $c)."'", $categories));
         [$minLng, $minLat, $maxLng, $maxLat] = array_map(fn ($v) => sprintf('%.6F', (float) $v), $box);
         $extensions = $this->quote(storage_path('app/duckdb/extensions'));
+        // The PHP processes run as www-data, whose home is not writable; DuckDB
+        // keeps its own files under the home directory unless told otherwise.
+        $home = $this->quote(storage_path('app/duckdb'));
         $memory = preg_replace('/[^0-9A-Za-z]/', '', (string) $config['memory_limit']);
         $threads = max(1, (int) $config['threads']);
         $region = preg_replace('/[^a-z0-9-]/', '', (string) $config['region']);
         $out = $this->quote($output);
 
         return <<<SQL
+SET home_directory={$home};
 SET extension_directory={$extensions};
 SET memory_limit='{$memory}';
 SET threads={$threads};
