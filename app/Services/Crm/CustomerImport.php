@@ -22,6 +22,13 @@ use Illuminate\Validation\ValidationException;
  * header words people use ("Nama", "No HP", "Perusahaan"…), `commit` imports
  * with the mapping the person confirmed.
  *
+ * Every workspace's spreadsheets are different, so a column nobody recognises
+ * is not simply dropped: the preview describes each column (a few values, and
+ * the kind of field it looks like) so the dashboard can ask what to do with
+ * it — map it, make a custom field for it, or leave it out — and whatever the
+ * person chose is remembered for the next file with that column
+ * (ImportMemory).
+ *
  * A row is matched to an existing customer by phone or e-mail — the same two
  * identities the automatic recognition trusts, never the name — and then
  * either filled in (only what is empty), overwritten, or left alone. New rows
@@ -67,7 +74,7 @@ final class CustomerImport
     public function __construct(private CustomerService $customers) {}
 
     /**
-     * @return array{token: string, format: string, ignored: int, headers: list<string>, mapping: array<string, int|null>, custom_fields: list<array{key: string, label: string}>, rows: list<list<string>>, total_rows: int, area_code: array{suggested: string|null, missing: array<int, int>}|null}
+     * @return array{token: string, format: string, ignored: int, headers: list<string>, mapping: array<string, int|null>, remembered: list<string>, ignored_columns: list<int>, columns: list<array{type: string, options: list<string>, samples: list<string>}>, custom_fields: list<array{key: string, label: string}>, rows: list<list<string>>, total_rows: int, area_code: array{suggested: string|null, missing: array<int, int>}|null}
      */
     public function preview(int $tenantId, UploadedFile $file): array
     {
@@ -96,10 +103,11 @@ final class CustomerImport
 
         $headers = array_map(fn ($cell) => (string) $cell, array_shift($rows));
         $definitions = CustomFields::definitions($tenantId, 'customer');
-        $mapping = self::guessMapping($headers, $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label])->all());
+        $remembered = ImportMemory::recall($tenantId, $headers);
+        $mapping = self::guessMapping($headers, $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label])->all(), $remembered);
         $token = (string) Str::uuid();
 
-        Cache::put($this->cacheKey($tenantId, $token), ['rows' => $rows], now()->addMinutes(self::CACHE_MINUTES));
+        Cache::put($this->cacheKey($tenantId, $token), ['rows' => $rows, 'headers' => $headers], now()->addMinutes(self::CACHE_MINUTES));
 
         return [
             'token' => $token,
@@ -108,6 +116,14 @@ final class CustomerImport
             'ignored' => $book?->ignored ?? 0,
             'headers' => $headers,
             'mapping' => $mapping,
+            // Fields mapped as an earlier import did, rather than guessed.
+            'remembered' => array_values(array_filter(
+                array_keys($mapping),
+                fn ($field) => $mapping[$field] !== null && ($remembered[$mapping[$field]] ?? null) === $field,
+            )),
+            // Columns an earlier import left out on purpose.
+            'ignored_columns' => array_keys(array_filter($remembered, fn ($field) => $field === ImportMemory::IGNORED)),
+            'columns' => self::describeColumns($headers, $rows),
             'custom_fields' => $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label])->values()->all(),
             'rows' => array_slice($rows, 0, 10),
             'total_rows' => count($rows),
@@ -170,9 +186,10 @@ final class CustomerImport
      * @param  array<string, int|null>  $mapping  field (or "custom.{key}") => column index
      * @param  string|null  $areaCode  put in front of Brazilian numbers saved without one
      * @param  Connection|null  $connection  the connection the customers go to; the caller checked that `$actor` may open it
+     * @param  list<int>  $ignoredColumns  columns the person chose to leave out, remembered as such
      * @return array{created: int, updated: int, unchanged: int, skipped: int, rows: list<array{row: int, name: string|null, status: string, message: string|null}>}
      */
-    public function commit(User $actor, string $token, array $mapping, string $onMatch, ?string $areaCode = null, ?Connection $connection = null): array
+    public function commit(User $actor, string $token, array $mapping, string $onMatch, ?string $areaCode = null, ?Connection $connection = null, array $ignoredColumns = []): array
     {
         $cached = Cache::get($this->cacheKey($actor->tenant_id, $token));
 
@@ -225,6 +242,17 @@ final class CustomerImport
         }
 
         Cache::forget($this->cacheKey($actor->tenant_id, $token));
+
+        // A preview cached before this was deployed has no headers to remember by.
+        if (isset($cached['headers'])) {
+            ImportMemory::remember(
+                $actor->tenant_id,
+                $cached['headers'],
+                $mapping,
+                array_values(array_map('intval', $ignoredColumns)),
+                [...self::FIELDS, ...$definitions->keys()->map(fn ($key) => 'custom.'.$key)->all()],
+            );
+        }
 
         return $report;
     }
@@ -280,7 +308,7 @@ final class CustomerImport
             $value = $row['custom.'.$key] ?? null;
 
             if (filled($value)) {
-                $normalized = CustomFields::normalize($definition, trim((string) $value));
+                $normalized = CustomFields::normalize($definition, ImportValue::coerce($definition, (string) $value));
 
                 if ($normalized !== null) {
                     $custom[$key] = $normalized;
@@ -478,21 +506,77 @@ final class CustomerImport
     }
 
     /**
+     * A header the way columns are compared and remembered: no accents, no
+     * case, punctuation as spaces.
+     */
+    public static function headerKey(string $header): string
+    {
+        return trim((string) preg_replace('/\s+/', ' ', (string) preg_replace('/[^a-z0-9 ]+/', ' ', Str::lower(Str::ascii($header)))));
+    }
+
+    /**
+     * For each column: a few of its values, and the kind of custom field it
+     * looks like — what the dashboard shows when it asks what a column is.
+     *
+     * @param  list<string>  $headers
+     * @param  list<list<string>>  $rows
+     * @return list<array{type: string, options: list<string>, samples: list<string>}>
+     */
+    private static function describeColumns(array $headers, array $rows): array
+    {
+        $columns = [];
+
+        foreach (array_keys($headers) as $index) {
+            $values = array_map(fn ($row) => trim((string) ($row[$index] ?? '')), $rows);
+            $guess = ImportValue::guess($values);
+
+            $columns[] = $guess + [
+                'samples' => array_values(array_slice(array_unique(array_filter($values, fn ($value) => $value !== '')), 0, 3)),
+            ];
+        }
+
+        return $columns;
+    }
+
+    /**
      * @param  list<string>  $headers
      * @param  list<array{key: string, label: string}>  $customFields
+     * @param  array<int, string>  $remembered  index => field or ImportMemory::IGNORED, from earlier imports
      * @return array<string, int|null>
      */
-    public static function guessMapping(array $headers, array $customFields = []): array
+    public static function guessMapping(array $headers, array $customFields = [], array $remembered = []): array
     {
-        $normalize = fn ($text) => trim((string) preg_replace('/[^a-z0-9 ]+/', ' ', Str::lower(Str::ascii((string) $text))));
+        $normalize = fn ($text) => self::headerKey((string) $text);
         $normalized = array_map($normalize, $headers);
         $mapping = array_fill_keys(self::FIELDS, null);
         $taken = [];
 
-        // Custom fields first, by their exact label or key: a column named
-        // after the workspace's own field is that field, not a guess.
         foreach ($customFields as $field) {
             $mapping['custom.'.$field['key']] = null;
+        }
+
+        // What the workspace did with these columns before comes first —
+        // including leaving one out, which is not then guessed again. A choice
+        // naming a field that no longer exists is passed over.
+        foreach ($remembered as $index => $field) {
+            if (! isset($headers[$index])) {
+                continue;
+            }
+
+            if ($field === ImportMemory::IGNORED) {
+                $taken[$index] = true;
+            } elseif (array_key_exists($field, $mapping) && $mapping[$field] === null) {
+                $mapping[$field] = $index;
+                $taken[$index] = true;
+            }
+        }
+
+        // Custom fields next, by their exact label or key: a column named
+        // after the workspace's own field is that field, not a guess.
+        foreach ($customFields as $field) {
+            if ($mapping['custom.'.$field['key']] !== null) {
+                continue;
+            }
 
             foreach ($normalized as $index => $header) {
                 if (! isset($taken[$index]) && $header !== '' && in_array($header, [$normalize($field['label']), $normalize($field['key'])], true)) {
@@ -504,6 +588,10 @@ final class CustomerImport
         }
 
         foreach (self::HEADER_WORDS as $field => $words) {
+            if ($mapping[$field] !== null) {
+                continue;
+            }
+
             foreach ($normalized as $index => $header) {
                 if (isset($taken[$index]) || $header === '') {
                     continue;

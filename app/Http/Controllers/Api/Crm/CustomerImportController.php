@@ -34,11 +34,14 @@ class CustomerImportController extends Controller
             'area_code' => ['nullable', 'string', 'regex:/^[1-9]{2}$/'],
             // Whose attendants see the customers from the start.
             'connection_id' => ['nullable', 'integer'],
+            // Columns the person chose to leave out, remembered for next time.
+            'ignored_columns' => ['nullable', 'array', 'max:500'],
+            'ignored_columns.*' => ['integer', 'min:0'],
         ]);
 
         $user = $request->user();
         $connection = $this->connection($user, $data['connection_id'] ?? null);
-        $report = $this->import->commit($user, $data['token'], $data['mapping'], $data['on_match'], $data['area_code'] ?? null, $connection);
+        $report = $this->import->commit($user, $data['token'], $data['mapping'], $data['on_match'], $data['area_code'] ?? null, $connection, $data['ignored_columns'] ?? []);
 
         AuditLog::record('crm.import', 'Imported CRM customers', [
             'tenant_id' => $user->tenant_id,
