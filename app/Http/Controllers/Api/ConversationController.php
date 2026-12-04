@@ -25,6 +25,7 @@ use App\Jobs\SendReadReceipt;
 use App\Models\Connection;
 use App\Models\Contact;
 use App\Models\Conversation;
+use App\Models\Message;
 use App\Models\Tag;
 use App\Observers\ConversationObserver;
 use App\Services\AutomatedMessageService;
@@ -420,12 +421,123 @@ class ConversationController extends Controller
 
         $this->refuseIfStorageFull($request);
 
-        $recipient = strtolower(trim($validated['to']));
         $subject = trim((string) ($validated['subject'] ?? ''));
-        if ($subject === '') {
-            $subject = '(no subject)';
+
+        return $this->sendIntoEmailThread(
+            $connection,
+            $validated['to'],
+            $subject === '' ? '(no subject)' : $subject,
+            fn (Conversation $conversation, string $subject) => (new EmailHandler)->sendNewEmail(
+                $conversation,
+                $subject,
+                (string) ($validated['message'] ?? ''),
+                $request->file('attachments', [])
+            ),
+        );
+    }
+
+    /**
+     * Forward an e-mail of this thread (received or sent) to a new recipient,
+     * with its attachments. The forward opens — or continues — its own thread
+     * with that recipient, exactly like a composed mail; see
+     * EmailHandler::forwardEmail for what travels.
+     *
+     * skip_attachments: positions in the original's attachment list to leave
+     * out. connection_id: the mailbox it leaves from, default the original's.
+     */
+    public function forwardEmail(Request $request, int $id, int $message_id)
+    {
+        $source = Conversation::readableBy(Auth::user())->with('connection')->findOrFail($id);
+
+        if (! $source->isAccessibleBy(Auth::user())) {
+            return response()->json(['message' => 'Unauthorized'], 403);
         }
 
+        $original = $source->messages()->findOrFail($message_id);
+
+        if (! is_array($original->meta['email'] ?? null)) {
+            return response()->json(['message' => 'Only e-mails can be forwarded.', 'code' => 'not_an_email'], 422);
+        }
+
+        $validated = $request->validate([
+            'connection_id' => ['nullable', 'integer'],
+            'to' => ['required', 'email'],
+            'subject' => ['nullable', 'string', 'max:255'],
+            'message' => ['nullable', 'string'],
+            'skip_attachments' => ['nullable', 'array'],
+            'skip_attachments.*' => ['integer', 'min:0'],
+            'attachments' => ['nullable', 'array', 'max:20'],
+            'attachments.*' => ['file', 'max:25600'],
+        ]);
+
+        $connection = Connection::where('id', $validated['connection_id'] ?? $source->connection_id)
+            ->where('tenant_id', Auth::user()->tenant_id)
+            ->where('channel', Channel::Email)
+            ->firstOrFail();
+
+        if (! Auth::user()->canAccessConnection($connection)) {
+            return response()->json(['message' => 'Unauthorized'], 403);
+        }
+
+        if ($connection->status !== ConnectionStatus::Active) {
+            return response()->json(['message' => 'Connection is not active'], 400);
+        }
+
+        $skip = array_map('intval', $validated['skip_attachments'] ?? []);
+
+        // The forward stores its own copy of every file it carries.
+        $this->refuseIfStorageFull($request, $this->forwardedBytes($original, $skip));
+
+        $subject = trim((string) ($validated['subject'] ?? ''))
+            ?: EmailHandler::forwardSubject($original->meta['email']['subject'] ?? null);
+
+        return $this->sendIntoEmailThread(
+            $connection,
+            $validated['to'],
+            $subject,
+            fn (Conversation $conversation, string $subject) => (new EmailHandler)->forwardEmail(
+                $conversation,
+                $original,
+                $subject,
+                (string) ($validated['message'] ?? ''),
+                $skip,
+                $request->file('attachments', []),
+            ),
+        );
+    }
+
+    /** @param  array<int, int>  $skip */
+    private function forwardedBytes(Message $original, array $skip): int
+    {
+        $bytes = 0;
+
+        foreach ((array) ($original->meta['email']['attachments'] ?? []) as $index => $attachment) {
+            $path = is_array($attachment) ? ($attachment['path'] ?? null) : null;
+
+            if (in_array((int) $index, $skip, true) || ! is_string($path) || $path === '') {
+                continue;
+            }
+
+            try {
+                $bytes += (int) MediaStorage::disk()->size($path);
+            } catch (\Throwable) {
+                // A missing file is refused, with its name, by the handler.
+            }
+        }
+
+        return $bytes;
+    }
+
+    /**
+     * Send a new mail (composed or forwarded) to $to, in the open thread with
+     * that recipient and subject or a new one. A failed send leaves no empty
+     * thread behind — but never deletes one that was merely reused.
+     *
+     * @param  \Closure(Conversation, string): Message  $send
+     */
+    private function sendIntoEmailThread(Connection $connection, string $to, string $subject, \Closure $send)
+    {
+        $recipient = strtolower(trim($to));
         $contact = Contact::createFromExternalData($connection, $recipient, $recipient);
 
         // Reuse an open thread with the same recipient+subject instead of always
@@ -435,20 +547,11 @@ class ConversationController extends Controller
         $resolved = (new OutboundConversationResolver)->resolve($connection, $contact, emailSubject: $subject);
 
         $conversation = $resolved->conversation;
-        $createdConversation = $resolved->wasCreated;
 
         try {
-            $message = (new EmailHandler)->sendNewEmail(
-                $conversation,
-                $subject,
-                (string) ($validated['message'] ?? ''),
-                $request->file('attachments', [])
-            );
+            $message = $send($conversation, $subject);
         } catch (\Throwable $th) {
-            // Roll back the empty conversation we just opened so a failed send
-            // doesn't leave a dangling thread — but never delete a pre-existing
-            // thread that was merely reused.
-            if ($createdConversation) {
+            if ($resolved->wasCreated) {
                 $conversation->delete();
             }
 
@@ -461,15 +564,16 @@ class ConversationController extends Controller
                 return response()->json(['message' => $th->getMessage()], $status);
             }
 
-            Log::error('ConversationController: Failed to compose email', [
+            Log::error('ConversationController: Failed to send email', [
                 'connection_id' => $connection->id,
+                'exception' => $th::class,
                 'error' => $th->getMessage(),
             ]);
 
             return response()->json(['message' => 'Failed to send email'], 500);
         }
 
-        $message?->update(['sent_by_user_id' => Auth::id()]);
+        $message->update(['sent_by_user_id' => Auth::id()]);
 
         broadcast(new MessageReceived($message));
         broadcast(new ConversationUpdated($conversation->load('contact')));
@@ -1200,9 +1304,9 @@ class ConversationController extends Controller
      *
      * @throws \App\Exceptions\Media\StorageQuotaExceededException
      */
-    private function refuseIfStorageFull(Request $request): void
+    private function refuseIfStorageFull(Request $request, int $extraBytes = 0): void
     {
-        $bytes = 0;
+        $bytes = $extraBytes;
 
         foreach (Arr::flatten($request->allFiles()) as $file) {
             if ($file instanceof UploadedFile) {

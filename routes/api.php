@@ -651,6 +651,7 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
         Route::put('/conversations/{id}/messages/{message_id}', [ConversationController::class, 'editMessage']);
         Route::delete('/conversations/{id}/messages/{message_id}', [ConversationController::class, 'deleteMessage']);
         Route::get('/conversations/{id}/messages/{message_id}/email-html', [ConversationController::class, 'emailHtml']);
+        Route::post('/conversations/{id}/messages/{message_id}/forward', [ConversationController::class, 'forwardEmail'])->middleware('throttle:30,1,email-forward');
 
         // Internal notes about a thread. Never leave the dashboard; any member
         // holding the connection may write one, only the author (or an owner)

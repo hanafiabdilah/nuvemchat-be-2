@@ -25,6 +25,7 @@ use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Symfony\Component\Mailer\Mailer;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
+use Symfony\Component\Mime\Part\DataPart;
 
 class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
 {
@@ -148,21 +149,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         $files = array_values(array_filter($attachments, fn ($file) => $file instanceof UploadedFile));
         $this->attachFilesToEmail($email, $files);
 
-        try {
-            (new Mailer(app(EmailSmtpTransportFactory::class)->make($credentials, $password)))->send($email);
-        } catch (TransportExceptionInterface $exception) {
-            $this->logSendFailure($conversation, $exception);
-
-            if ($this->isSmtpAuthenticationFailure($exception)) {
-                throw new ConnectionException('Falha na autenticacao SMTP: usuario ou senha invalidos.', 422, previous: $exception);
-            }
-
-            throw new ConnectionException('Falha ao enviar e-mail pelo servidor SMTP.', 502, previous: $exception);
-        } catch (\Throwable $exception) {
-            $this->logSendFailure($conversation, $exception);
-
-            throw new ConnectionException('Falha ao enviar e-mail pelo servidor SMTP.', 502, previous: $exception);
-        }
+        $this->deliver($conversation, $credentials, $password, $email);
 
         $storedAttachments = $this->storeFiles($messageId, $files);
 
@@ -188,6 +175,263 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         ]);
 
         return $message->refresh();
+    }
+
+    /**
+     * Forward an e-mail already in the inbox (received or sent) to someone
+     * new, with the files it carried.
+     *
+     * A forward is a new mail, not a reply: its own thread with the recipient,
+     * no In-Reply-To/References (the recipient never saw the original thread).
+     * The original goes below the agent's note under the usual "Mensagem
+     * encaminhada" header, and its HTML is kept when there is one — a forward
+     * flattened to plain text loses tables, links and the inline images that
+     * make an invoice or a contract readable.
+     *
+     * Attachments are read back from our own storage, so only the ones still
+     * on disk can travel. $skip names the ones the agent left out (by position
+     * in meta.email.attachments); any other that cannot be read is refused
+     * rather than silently dropped — a forward missing the contract it was
+     * sent to deliver is worse than one that says so before leaving.
+     *
+     * Inline images keep their Content-ID when the HTML refers to them, so the
+     * recipient sees them in place instead of as loose files.
+     *
+     * @param  array<int, int>  $skip
+     * @param  array<int, UploadedFile>  $extraFiles
+     */
+    public function forwardEmail(
+        Conversation $conversation,
+        Message $source,
+        string $subject,
+        string $note,
+        array $skip = [],
+        array $extraFiles = [],
+    ): Message {
+        $connection = $conversation->connection;
+        $credentials = $this->credentials($connection->credentials ?? []);
+        $password = $this->decryptPassword($credentials);
+        $recipient = $this->recipientEmail($conversation);
+        $original = (array) ($source->meta['email'] ?? []);
+
+        $note = trim($note);
+        $subject = trim($subject) ?: self::forwardSubject($original['subject'] ?? null);
+        $messageId = $this->generateMessageId($credentials['email']);
+        $header = $this->forwardHeader($source, $original);
+
+        $text = ltrim(($note === '' ? '' : $note."\n\n").$header."\n\n".trim((string) $source->body));
+        $html = $this->forwardHtml($note, $header, $original);
+
+        $kept = $this->keptAttachments($original, $skip);
+
+        $email = (new Email())
+            ->from(new Address($credentials['email'], $connection->name ?: $credentials['email']))
+            ->to(new Address($recipient, $conversation->contact?->name ?: ''))
+            ->subject($subject)
+            ->text($text);
+
+        if ($html !== null) {
+            $email->html($html);
+        }
+
+        $email->getHeaders()->addIdHeader('Message-ID', $messageId);
+
+        foreach ($kept as $attachment) {
+            $part = new DataPart($attachment['content'], $attachment['name'], $attachment['content_type'] ?: null);
+
+            $cid = $attachment['content_id'];
+            if ($html !== null && $cid && str_contains($html, 'cid:'.$cid)) {
+                // Symfony only accepts a Content-ID with an "@", and mail
+                // clients write plenty without one (Gmail: f_mw9ytgug0). Then
+                // the part is named after it instead: Symfony finds the name in
+                // the HTML, gives the part a valid ID and rewrites the cid: for
+                // us.
+                str_contains($cid, '@') ? $part->setContentId($cid) : $part->setName($cid);
+                $part->asInline();
+            }
+
+            $email->addPart($part);
+        }
+
+        $files = array_values(array_filter($extraFiles, fn ($file) => $file instanceof UploadedFile));
+        $this->attachFilesToEmail($email, $files);
+
+        $this->deliver($conversation, $credentials, $password, $email);
+
+        // Our own copies: the original's files are purged on the original's
+        // clock, and this message must not point at them when they go.
+        $stored = [];
+        foreach ($kept as $attachment) {
+            $path = MediaFilename::path(
+                'media',
+                MediaFilename::token(),
+                $attachment['name'],
+                pathinfo($attachment['name'], PATHINFO_EXTENSION),
+                'attachment',
+            );
+            MediaStorage::disk()->put($path, $attachment['content']);
+
+            $stored[] = array_filter([
+                'name' => $attachment['name'],
+                'content_type' => $attachment['content_type'],
+                'content_id' => $attachment['content_id'],
+                'path' => $path,
+            ], fn ($value) => $value !== null);
+        }
+        $stored = [...$stored, ...$this->storeFiles($messageId, $files)];
+
+        $emailMeta = [
+            'subject' => $subject,
+            'from' => $credentials['email'],
+            'to' => [$recipient],
+            'message_id' => $messageId,
+            'forwarded' => [
+                'conversation_id' => $source->conversation_id,
+                'message_id' => $source->id,
+                'from' => $original['from'] ?? null,
+                'subject' => $original['subject'] ?? null,
+            ],
+        ];
+        if ($stored !== []) {
+            $emailMeta['attachments'] = $stored;
+        }
+        if ($html !== null) {
+            $htmlPath = 'media/'.MediaFilename::token().'/forward.html';
+            MediaStorage::disk()->put($htmlPath, $html);
+            $emailMeta['html_path'] = $htmlPath;
+        }
+
+        $message = $conversation->messages()->create([
+            'external_id' => $messageId,
+            'sender_type' => SenderType::Outgoing,
+            'message_type' => MessageType::Text,
+            // The column is TEXT (64KB); the full original stays in the HTML.
+            'body' => mb_strcut($text, 0, 60000),
+            'attachment' => $stored[0]['path'] ?? null,
+            'sent_at' => now(),
+            'delivery_at' => now(),
+            'meta' => ['email' => $emailMeta],
+        ]);
+
+        return $message->refresh();
+    }
+
+    public static function forwardSubject(?string $subject): string
+    {
+        $subject = trim((string) $subject);
+
+        if ($subject === '') {
+            $subject = '(no subject)';
+        }
+
+        return preg_match('/^\s*(fwd?|enc)\s*:/i', $subject) ? $subject : 'Fwd: '.$subject;
+    }
+
+    /**
+     * The files of the original that travel, read into memory.
+     *
+     * @param  array<string, mixed>  $original
+     * @param  array<int, int>  $skip
+     * @return array<int, array{name: string, content_type: ?string, content_id: ?string, content: string}>
+     */
+    private function keptAttachments(array $original, array $skip): array
+    {
+        $kept = [];
+
+        foreach ((array) ($original['attachments'] ?? []) as $index => $attachment) {
+            if (in_array((int) $index, $skip, true) || ! is_array($attachment)) {
+                continue;
+            }
+
+            $name = (string) ($attachment['name'] ?? 'attachment');
+            $path = $attachment['path'] ?? null;
+            $content = is_string($path) && $path !== '' ? MediaStorage::disk()->get($path) : null;
+
+            if (! is_string($content)) {
+                throw ValidationException::withMessages([
+                    'skip_attachments' => "O anexo \"{$name}\" não está mais disponível. Desmarque-o para encaminhar o restante.",
+                ]);
+            }
+
+            $kept[] = [
+                'name' => $name,
+                'content_type' => $attachment['content_type'] ?? null,
+                'content_id' => isset($attachment['content_id']) && $attachment['content_id'] !== ''
+                    ? trim((string) $attachment['content_id'], '<>')
+                    : null,
+                'content' => $content,
+            ];
+        }
+
+        return $kept;
+    }
+
+    /** @param  array<string, mixed>  $original */
+    private function forwardHeader(Message $source, array $original): string
+    {
+        $from = (string) ($original['from'] ?? '');
+        $name = $source->sender_type === SenderType::Outgoing
+            ? ($source->conversation?->connection?->name ?: '')
+            : (string) ($source->conversation?->contact?->name ?? '');
+        $fromLine = $name !== '' && strcasecmp($name, $from) !== 0 ? "{$name} <{$from}>" : $from;
+
+        $lines = [
+            '---------- Mensagem encaminhada ----------',
+            'De: '.$fromLine,
+            'Data: '.$this->messageDate($source),
+            'Assunto: '.trim((string) ($original['subject'] ?? '')),
+            'Para: '.implode(', ', (array) ($original['to'] ?? [])),
+        ];
+
+        if (! empty($original['cc'])) {
+            $lines[] = 'Cc: '.implode(', ', (array) $original['cc']);
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * The original's HTML with the note and header put at the top of its
+     * <body>, so its own <head> styles keep applying. Null when the original
+     * was plain text: the text part says everything then.
+     *
+     * @param  array<string, mixed>  $original
+     */
+    private function forwardHtml(string $note, string $header, array $original): ?string
+    {
+        $path = $original['html_path'] ?? null;
+        $html = is_string($path) && $path !== '' ? MediaStorage::disk()->get($path) : null;
+
+        if (! is_string($html) || trim($html) === '') {
+            return null;
+        }
+
+        $escape = fn (string $text) => nl2br(htmlspecialchars($text, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        $prefix = ($note === '' ? '' : '<div>'.$escape($note).'</div><br>')
+            .'<div style="color:#555">'.$escape($header).'</div><br>';
+
+        $withPrefix = preg_replace_callback('/<body\b[^>]*>/i', fn (array $m) => $m[0].$prefix, $html, 1, $count);
+
+        return $count > 0 && is_string($withPrefix) ? $withPrefix : $prefix.$html;
+    }
+
+    private function deliver(Conversation $conversation, array $credentials, string $password, Email $email): void
+    {
+        try {
+            (new Mailer(app(EmailSmtpTransportFactory::class)->make($credentials, $password)))->send($email);
+        } catch (TransportExceptionInterface $exception) {
+            $this->logSendFailure($conversation, $exception);
+
+            if ($this->isSmtpAuthenticationFailure($exception)) {
+                throw new ConnectionException('Falha na autenticacao SMTP: usuario ou senha invalidos.', 422, previous: $exception);
+            }
+
+            throw new ConnectionException('Falha ao enviar e-mail pelo servidor SMTP.', 502, previous: $exception);
+        } catch (\Throwable $exception) {
+            $this->logSendFailure($conversation, $exception);
+
+            throw new ConnectionException('Falha ao enviar e-mail pelo servidor SMTP.', 502, previous: $exception);
+        }
     }
 
     private function sendEmailReply(
@@ -230,21 +474,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         $files = $this->collectAttachments($data, $attachmentField);
         $this->attachFilesToEmail($email, $files);
 
-        try {
-            (new Mailer(app(EmailSmtpTransportFactory::class)->make($credentials, $password)))->send($email);
-        } catch (TransportExceptionInterface $exception) {
-            $this->logSendFailure($conversation, $exception);
-
-            if ($this->isSmtpAuthenticationFailure($exception)) {
-                throw new ConnectionException('Falha na autenticacao SMTP: usuario ou senha invalidos.', 422, previous: $exception);
-            }
-
-            throw new ConnectionException('Falha ao enviar e-mail pelo servidor SMTP.', 502, previous: $exception);
-        } catch (\Throwable $exception) {
-            $this->logSendFailure($conversation, $exception);
-
-            throw new ConnectionException('Falha ao enviar e-mail pelo servidor SMTP.', 502, previous: $exception);
-        }
+        $this->deliver($conversation, $credentials, $password, $email);
 
         $storedAttachments = $this->storeFiles($messageId, $files);
 
