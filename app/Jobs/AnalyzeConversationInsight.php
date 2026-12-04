@@ -33,8 +33,8 @@ class AnalyzeConversationInsight implements ShouldQueue
 
     public int $backoff = 300;
 
-    /** One hub call of up to 120 s, plus reading the thread. */
-    public int $timeout = 180;
+    /** Up to two hub calls (a retry on an unreadable answer) of 120 s each. */
+    public int $timeout = 280;
 
     public function __construct(public int $conversationId) {}
 

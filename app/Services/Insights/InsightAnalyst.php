@@ -67,16 +67,18 @@ class InsightAnalyst
      * Bumped whenever the instructions below change in a way that should make
      * stored readings stale. Part of every result's cache key.
      */
-    public const PROMPT_VERSION = 'insights-2026-12-03';
+    public const PROMPT_VERSION = 'insights-2026-12-04';
 
     /** Ceiling on the agents' instructions copied into the analyst's prompt. */
-    private const MAX_INSTRUCTION_CHARS = 40000;
+    private const MAX_INSTRUCTION_CHARS = 80000;
 
     /**
      * Knowledge copied onto the analyst, in characters: each item is one hub
-     * request, and the hub refuses a body over ~100 KB.
+     * request. The hub takes a 2 MB body since Dec 2026 (it refused ~100 KB
+     * before); 100,000 characters stays well inside it even with every
+     * accented letter escaped to six bytes.
      */
-    private const MAX_KNOWLEDGE_ITEM_CHARS = 30000;
+    private const MAX_KNOWLEDGE_ITEM_CHARS = 100000;
 
     private const MAX_KNOWLEDGE_CHARS = 400000;
 
@@ -158,16 +160,37 @@ class InsightAnalyst
     }
 
     /**
-     * One run. Returns what the model wrote and what it cost.
+     * One run. Returns what the model wrote, why it stopped and what it cost.
      *
-     * @return array{text: string, hub_run_id: ?string, model: ?string, cost_usd: ?float, input_tokens: int, cached_input_tokens: int, output_tokens: int}
+     * $options, all optional and per run (the same analyst answers three
+     * shapes): `response_format` (InsightSchemas), `effort` (low|medium|high)
+     * and `max_tokens`. They are dropped when config('insights.hub.run_options')
+     * is off, and for a model the provider would not take them for — see
+     * runRaw().
+     *
+     * @param  array{response_format?: array<string, mixed>, effort?: string, max_tokens?: int}  $options
+     * @return array{text: string, stop_reason: ?string, hub_run_id: ?string, model: ?string, cost_usd: ?float, input_tokens: int, cached_input_tokens: int, output_tokens: int}
      */
-    public function run(InsightSetting $setting, string $content, string $purpose, int $timeout = 120): array
+    public function run(InsightSetting $setting, string $content, string $purpose, int $timeout = 120, array $options = []): array
     {
         $this->syncAgent($setting);
         $this->syncKnowledge($setting);
 
-        return $this->runRaw($setting, $content, $purpose, $timeout);
+        if (! config('insights.hub.run_options', true) || Cache::has($this->plainKey($setting))) {
+            $options = [];
+        }
+
+        return $this->runRaw($setting, $content, $purpose, $timeout, options: array_filter($options, fn ($value) => $value !== null));
+    }
+
+    /**
+     * Set after a provider refused the per-run options for this model, so the
+     * next runs go plain straight away instead of paying a failed call each.
+     * Never forever: the hub or the provider may start taking them.
+     */
+    private function plainKey(InsightSetting $setting): string
+    {
+        return 'insights:hub-plain:'.$setting->providerCredential?->provider.':'.$setting->model;
     }
 
     /**
@@ -562,7 +585,7 @@ class InsightAnalyst
     /**
      * @return array{text: string, hub_run_id: ?string, model: ?string, cost_usd: ?float, input_tokens: int, cached_input_tokens: int, output_tokens: int}
      */
-    private function runRaw(InsightSetting $setting, string $content, string $purpose, int $timeout, bool $healed = false): array
+    private function runRaw(InsightSetting $setting, string $content, string $purpose, int $timeout, bool $healed = false, array $options = []): array
     {
         $conversationId = 'insights-'.bin2hex(random_bytes(8));
 
@@ -571,11 +594,10 @@ class InsightAnalyst
             'responseMode' => 'sync',
             'conversation' => [
                 'externalId' => $conversationId,
-                // No customer behind this run. 'whatsapp' is the value every
-                // working run in this deployment sends, and the hub rejects a
-                // whole run over one value it does not recognise — see the same
-                // note in FlowAssistantService::runRaw().
-                'channel' => 'whatsapp',
+                // No customer behind this run. The hub takes any non-empty
+                // value here since Dec 2026 (it was 'whatsapp' until then, the
+                // one value every working run sent).
+                'channel' => (string) config('insights.hub.channel', 'internal'),
                 'contactExternalId' => $conversationId,
                 'contactName' => 'Reports',
             ],
@@ -585,6 +607,18 @@ class InsightAnalyst
             ],
             'metadata' => ['purpose' => $purpose],
         ];
+
+        if (isset($options['response_format'])) {
+            $payload['responseFormat'] = $options['response_format'];
+        }
+
+        if (isset($options['effort'])) {
+            $payload['effort'] = $options['effort'];
+        }
+
+        if (isset($options['max_tokens'])) {
+            $payload['maxTokens'] = (int) $options['max_tokens'];
+        }
 
         $response = Http::timeout($timeout)
             ->withHeaders($this->headers($setting))
@@ -601,12 +635,36 @@ class InsightAnalyst
             $this->pushAgent($setting);
             $setting->save();
 
-            return $this->runRaw($setting, $content, $purpose, $timeout, healed: true);
+            return $this->runRaw($setting, $content, $purpose, $timeout, healed: true, options: $options);
+        }
+
+        $data = $response->json() ?? [];
+
+        // A provider that does not take the schema or the effort for this model
+        // refuses the request (400) or fails the run. Once, plainly, before
+        // giving up: the prompt still describes the shape in words.
+        $refused = $response->status() === 400
+            || ($response->successful() && strtoupper((string) ($data['status'] ?? '')) === 'FAILED');
+
+        if ($options !== [] && $refused) {
+            Log::warning('InsightAnalyst: the hub refused the per-run options, retrying without them', [
+                'tenant_id' => $setting->tenant_id,
+                'model' => $setting->model,
+                'purpose' => $purpose,
+                'status' => $response->status(),
+                'error' => mb_substr($response->body(), 0, 500),
+            ]);
+
+            $plain = $this->runRaw($setting, $content, $purpose, $timeout, $healed);
+
+            // A 400 is the request itself; a failed run may have been a blip,
+            // so it is remembered for an hour, not a day.
+            Cache::put($this->plainKey($setting), true, $response->status() === 400 ? now()->addDay() : now()->addHour());
+
+            return $plain;
         }
 
         $this->ensureSuccessful($response, 'run the reports analyst');
-
-        $data = $response->json() ?? [];
 
         // ⚠️ A 200 can still carry a failed run (`status: FAILED`, `output:
         // null`) — see AiAgentHubTenantService::runAgent.
@@ -630,6 +688,8 @@ class InsightAnalyst
             'purpose' => $purpose,
             'hub_run_id' => $hubRunId,
             'model' => $data['model'] ?? null,
+            'stop_reason' => $data['output']['stopReason'] ?? null,
+            'structured' => isset($options['response_format']),
             'rented' => $setting->isRented(),
             'total_tokens' => $data['output']['usage']['totalTokens'] ?? null,
             'cost_usd' => $costUsd,
@@ -641,6 +701,9 @@ class InsightAnalyst
 
         return [
             'text' => (string) ($data['output']['message'] ?? ''),
+            // end_turn | max_tokens | refusal | tool_use | other — absent on a
+            // hub older than Dec 2026.
+            'stop_reason' => isset($data['output']['stopReason']) ? (string) $data['output']['stopReason'] : null,
             'hub_run_id' => $hubRunId,
             'model' => isset($data['model']) ? (string) $data['model'] : $setting->model,
             'cost_usd' => $costUsd,

@@ -26,12 +26,34 @@ return [
     'max_conversations' => (int) env('INSIGHTS_MAX_CONVERSATIONS', 300),
     'max_days' => (int) env('INSIGHTS_MAX_DAYS', 31),
 
-    // Characters of transcript sent per conversation. The brief asks for
-    // ~100,000 tokens (≈ 320,000); the hub refuses a request body over ~100 KB
-    // (413), and json_encode escapes every accented letter to six bytes, so
-    // until the hub raises its limit this stays well under it. Past it, the
-    // start and the most recent part are kept and the middle is marked cut.
-    'max_transcript_chars' => (int) env('INSIGHTS_MAX_TRANSCRIPT_CHARS', 50000),
+    // Characters of transcript sent per conversation. The hub takes a 2 MB
+    // body since Dec 2026 (~100 KB before), so the limit now is the model's
+    // context, not the request: 250,000 characters of Portuguese is about
+    // 70,000 tokens, which leaves room for the agents' instructions and
+    // knowledge on the analyst (up to ~140,000 tokens more) inside a 200k
+    // context. Past it, the start and the most recent part are kept and the
+    // middle is marked cut.
+    'max_transcript_chars' => (int) env('INSIGHTS_MAX_TRANSCRIPT_CHARS', 250000),
+
+    // Per-run settings the hub accepts since Dec 2026. Off = every run goes
+    // like before (shape asked for in the prompt, the agent's own limits).
+    'hub' => [
+        'run_options' => (bool) env('INSIGHTS_HUB_RUN_OPTIONS', true),
+
+        // conversation.channel of the analyst's runs: no customer behind them.
+        'channel' => env('INSIGHTS_HUB_CHANNEL', 'internal'),
+
+        // Reading one conversation is filling a form: low effort. The period
+        // report weighs everything at once: high. Max tokens per kind; a
+        // review cut at its limit is retried once with `review_max_tokens_retry`.
+        'review_effort' => env('INSIGHTS_REVIEW_EFFORT', 'low'),
+        'review_max_tokens' => (int) env('INSIGHTS_REVIEW_MAX_TOKENS', 8000),
+        'review_max_tokens_retry' => (int) env('INSIGHTS_REVIEW_MAX_TOKENS_RETRY', 16000),
+        'report_effort' => env('INSIGHTS_REPORT_EFFORT', 'high'),
+        'report_max_tokens' => (int) env('INSIGHTS_REPORT_MAX_TOKENS', 16000),
+        'summary_effort' => env('INSIGHTS_SUMMARY_EFFORT', 'medium'),
+        'summary_max_tokens' => (int) env('INSIGHTS_SUMMARY_MAX_TOKENS', 6000),
+    ],
 
     // For the preview's estimate only — measured figures replace these on the
     // report itself (the real cost is the sum of what each run reported).

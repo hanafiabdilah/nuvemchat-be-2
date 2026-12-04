@@ -38,6 +38,12 @@ class InsightSummaryWriter
             $setting,
             $this->prompt($overview, $reports, $currency, $locale),
             'report_summary',
+            120,
+            [
+                'response_format' => InsightSchemas::summary(),
+                'effort' => config('insights.hub.summary_effort') ?: null,
+                'max_tokens' => (int) config('insights.hub.summary_max_tokens', 6000),
+            ],
         );
 
         $answer = InsightAnswers::decode($run['text']) ?? [];

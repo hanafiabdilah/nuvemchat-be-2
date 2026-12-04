@@ -206,30 +206,77 @@ class ConversationAnalyzer
         $metrics = ConversationMetrics::for($conversation);
         $message = $this->message($conversation, $transcript, $metrics, $recordedCents, $currency, $timezone);
 
-        $run = $this->analyst->run($setting, $message, 'conversation_review');
+        $startedAt = microtime(true);
+        $options = self::reviewOptions();
+        $run = $this->analyst->run($setting, $message, 'conversation_review', 120, $options);
         $answer = InsightAnswers::decode($run['text']);
 
-        // One more try when the answer is not the form asked for: a model that
-        // wandered once usually does not twice. Never more — each try is paid.
+        // A refusal is the model's decision about this conversation; asking the
+        // same model again gets the same answer at the same price.
+        if ($run['stop_reason'] === 'refusal') {
+            throw new \RuntimeException('The AI model refused to review this conversation.');
+        }
+
+        // One more try when the answer is not the form asked for — with room to
+        // finish when the first was cut at its token limit, otherwise as is (a
+        // model that wandered once usually does not twice). Never more: each
+        // try is paid. And only while there is time left for it inside the
+        // job's timeout.
         if ($answer === null || ! InsightAnswers::isReview($answer)) {
+            $cut = $run['stop_reason'] === 'max_tokens';
+
             Log::warning('ConversationAnalyzer: the analyst did not answer in the expected format, retrying once', [
                 'conversation_id' => $conversation->id,
                 'hub_run_id' => $run['hub_run_id'],
+                'stop_reason' => $run['stop_reason'],
             ]);
 
+            if (microtime(true) - $startedAt > self::RETRY_WITHIN_SECONDS) {
+                throw new \RuntimeException($cut
+                    ? 'The AI answer was cut at its length limit.'
+                    : 'The reports analyst returned no structured answer.');
+            }
+
+            if ($cut) {
+                $options['max_tokens'] = (int) config('insights.hub.review_max_tokens_retry', 16000);
+            }
+
             $first = $run;
-            $run = $this->analyst->run($setting, $message, 'conversation_review');
+            $run = $this->analyst->run($setting, $message, 'conversation_review', 120, $options);
             $run = self::addUsage($run, $first);
             $answer = InsightAnswers::decode($run['text']);
 
             if ($answer === null || ! InsightAnswers::isReview($answer)) {
-                throw new \RuntimeException('The reports analyst returned no structured answer.');
+                throw new \RuntimeException($run['stop_reason'] === 'max_tokens'
+                    ? 'The AI answer was cut at its length limit.'
+                    : 'The reports analyst returned no structured answer.');
             }
         }
 
         $insight = $this->store($conversation, $tenant, $setting, $transcript, $answer, $run, $recordedCents, $currency, $cacheKey);
 
         return ['insight' => $insight, 'reused' => false];
+    }
+
+    /**
+     * A second try starts only this soon after the first began, so the two
+     * fit inside the reading jobs' 280 s timeout (two hub calls of up to 120 s).
+     */
+    private const RETRY_WITHIN_SECONDS = 140;
+
+    /**
+     * Per-run settings of a conversation review: the schema the answer must
+     * follow, low effort (it fills a form) and its token ceiling.
+     *
+     * @return array{response_format: array<string, mixed>, effort: ?string, max_tokens: int}
+     */
+    public static function reviewOptions(): array
+    {
+        return [
+            'response_format' => InsightSchemas::review(),
+            'effort' => config('insights.hub.review_effort') ?: null,
+            'max_tokens' => (int) config('insights.hub.review_max_tokens', 8000),
+        ];
     }
 
     /**

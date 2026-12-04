@@ -30,7 +30,11 @@ class AuditReportWriter
         $setting = $this->analyst->assertReady($tenant);
         $currency = $audit->totals['currency'] ?? $tenant->currency();
 
-        $run = $this->analyst->run($setting, $this->message($audit, $currency), 'audit_report', 180);
+        $run = $this->analyst->run($setting, $this->message($audit, $currency), 'audit_report', 180, [
+            'response_format' => InsightSchemas::auditReport(),
+            'effort' => config('insights.hub.report_effort') ?: null,
+            'max_tokens' => (int) config('insights.hub.report_max_tokens', 16000),
+        ]);
         $answer = InsightAnswers::decode($run['text']) ?? [];
 
         $known = array_flip(InsightAuditConversation::where('insight_audit_id', $audit->id)
@@ -136,11 +140,12 @@ class AuditReportWriter
     }
 
     /**
-     * The data, small enough for one hub request (~100 KB): when it is not,
+     * The data, small enough for the model to weigh at once: when it is not,
      * the longest lists lose their tail first — the counts always stay, only
-     * the number of examples shrinks.
+     * the number of examples shrinks. (The hub's body limit is 2 MB since Dec
+     * 2026; this is about the model's attention, not the request.)
      */
-    private static function fit(array $data, int $limit = 60000): string
+    private static function fit(array $data, int $limit = 200000): string
     {
         $encode = fn (array $value) => (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
