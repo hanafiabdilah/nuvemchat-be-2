@@ -38,6 +38,18 @@ return [
     'legacy_disk' => env('MEDIA_LEGACY_DISK'),
 
     /*
+    | Path on our own host through which browsers reach presigned media
+    | (MediaStorage::presignedUrl), proxied to the bucket by Caddy
+    | (deploy/Caddyfile, `handle_path /s3/*`). Some customers' DNS will not
+    | resolve the bucket's host, and every attachment then fails with
+    | ERR_NAME_NOT_RESOLVED. Empty = redirect straight to the bucket.
+    | ⚠️ The Caddy block must be live before this is: without it the path is
+    | answered by the SPA.
+    */
+
+    'bucket_proxy' => env('MEDIA_BUCKET_PROXY', '/s3'),
+
+    /*
     |--------------------------------------------------------------------------
     | Media retention
     |--------------------------------------------------------------------------

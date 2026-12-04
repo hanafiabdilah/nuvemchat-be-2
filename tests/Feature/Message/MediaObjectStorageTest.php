@@ -27,10 +27,16 @@ uses(RefreshDatabase::class);
  */
 function bucketDisk(string $name = 'media'): void
 {
-    config(["filesystems.disks.{$name}" => ['driver' => 's3', 'bucket' => 'pingly-media']]);
+    config(["filesystems.disks.{$name}" => [
+        'driver' => 's3',
+        'bucket' => 'pingly-media',
+        'endpoint' => 'https://ewr1.vultrobjects.com',
+        'root' => 'private',
+    ]]);
     Storage::fake($name);
     Storage::disk($name)->buildTemporaryUrlsUsing(
-        fn (string $path, $expiration) => "https://ewr1.vultrobjects.com/pingly-media/private/{$path}?X-Amz-Expires={$expiration->getTimestamp()}",
+        fn (string $path, $expiration, array $options = []) => "https://ewr1.vultrobjects.com/pingly-media/private/{$path}?X-Amz-Expires={$expiration->getTimestamp()}"
+            .($options === [] ? '' : '&'.http_build_query($options)),
     );
 }
 
@@ -108,11 +114,47 @@ test('on object storage a signed link redirects to a presigned url instead of st
     $response = $this->get(MediaStorage::signedUrl('media/1_photo.jpg', now()->addDays(30)));
 
     // Rounded to the hour, so a browser seeing it again uses its cache.
+    // Served under our own host: the bucket's may not resolve for the customer.
     $response->assertRedirect(
-        'https://ewr1.vultrobjects.com/pingly-media/private/media/1_photo.jpg?X-Amz-Expires='
+        url('/s3/pingly-media/private/media/1_photo.jpg').'?X-Amz-Expires='
         .now()->startOfHour()->addHours(2)->getTimestamp()
+        .'&ResponseContentType=image%2Fjpeg&ResponseContentDisposition=inline'
     );
     expect($response->headers->get('Cache-Control'))->toContain('max-age=600');
+});
+
+test('with the bucket proxy switched off the redirect goes straight to the bucket', function () {
+    bucketDisk();
+    config(['media.disk' => 'media', 'media.bucket_proxy' => '']);
+    Storage::disk('media')->put('media/1_photo.jpg', 'jpeg-bytes');
+
+    $location = $this->get(MediaStorage::signedUrl('media/1_photo.jpg', now()->addDays(30)))
+        ->assertRedirect()->headers->get('Location');
+
+    expect($location)->toStartWith('https://ewr1.vultrobjects.com/pingly-media/private/media/1_photo.jpg?');
+});
+
+test('a file from a stranger is never rendered as a page of our origin', function () {
+    // Inbound attachments and widget uploads are chosen by whoever sent them,
+    // and now come from the dashboard's own host. Only types that cannot carry
+    // script render in place — with the type their extension says, not the one
+    // stored with the object — and everything else downloads.
+    bucketDisk();
+    config(['media.disk' => 'media']);
+
+    $location = fn (string $path) => $this->get(MediaStorage::signedUrl($path, now()->addDays(30)))
+        ->assertRedirect()->headers->get('Location');
+
+    foreach (['media/9/page.html', 'media/9/logo.svg', 'media/9/run.js', 'media/9/Contrato.docx', 'media/9/noext'] as $path) {
+        Storage::disk('media')->put($path, '<script>alert(1)</script>');
+        expect($location($path))->toContain('ResponseContentDisposition=attachment')
+            ->not->toContain('ResponseContentType');
+    }
+
+    Storage::disk('media')->put('media/9/CTPS_053.559.465-85.pdf', '%PDF-1.5');
+    expect($location('media/9/CTPS_053.559.465-85.pdf'))
+        ->toContain('ResponseContentType=application%2Fpdf')
+        ->toContain('ResponseContentDisposition=inline');
 });
 
 test('while media is moving, a file not yet in the bucket is still served from the old disk', function () {

@@ -179,7 +179,7 @@
     # the widget they install talks to the origin that served them, and that
     # API answers 404 on this domain. Handing out a widget that cannot reach
     # its backend is worse than not handing one out.
-    @platform_only path /webmin /webmin/* /api/admin /api/admin/* /webhook /webhook/* /widget-api /widget-api/* /widget.js /widget/* /oauth/instagram/* /oauth/facebook/* /oauth/tiktok/* /oauth/youtube/* /instagram/deletion-status /broadcasting /broadcasting/* /storage /storage/* /gallery/* /flow-payments/* /flow-invoices/* /mcp /mcp/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/* /.well-known/oauth-authorization-server /r/*
+    @platform_only path /webmin /webmin/* /api/admin /api/admin/* /webhook /webhook/* /widget-api /widget-api/* /widget.js /widget/* /oauth/instagram/* /oauth/facebook/* /oauth/tiktok/* /oauth/youtube/* /instagram/deletion-status /broadcasting /broadcasting/* /storage /storage/* /s3 /s3/* /gallery/* /flow-payments/* /flow-invoices/* /mcp /mcp/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/* /.well-known/oauth-authorization-server /r/*
     handle @platform_only {
         header Cache-Control "no-store"
         respond 404
@@ -337,6 +337,45 @@ chat.pingly.com.br {
             reverse_proxy https://ewr1.vultrobjects.com {
                 header_up Host ewr1.vultrobjects.com
             }
+        }
+    }
+
+    # Private media on its way to a browser. The signed route
+    # (MediaFileController) answers with a presigned URL, and
+    # MediaStorage::presignedUrl moves that URL under this host: some
+    # customers' DNS will not resolve ewr1.vultrobjects.com (filters, ISP
+    # resolvers), and every attachment then failed with ERR_NAME_NOT_RESOLVED
+    # while the dashboard itself loaded fine.
+    #
+    # Forwarded untouched: the signature covers path and query, so nothing
+    # here may rewrite either — handle_path only strips "/s3". The bucket checks
+    # the signature; an unsigned request is refused there.
+    #
+    # ⚠️ Scoped to this bucket's private prefix. Without that, our domain would
+    # proxy any public bucket on the same Vultr endpoint — someone else's files
+    # served as chat.pingly.com.br.
+    #
+    # The bytes now come from the dashboard's origin, and many were sent by
+    # strangers. The presigned URL already tells the bucket to download
+    # anything that is not an image, media or PDF and fixes the content type of
+    # what renders; nosniff is what holds if those two ever disagree.
+    handle_path /s3/* {
+        @bucket path /pingly-media/private/*
+        handle @bucket {
+            header {
+                X-Content-Type-Options "nosniff"
+                -Set-Cookie
+            }
+            reverse_proxy https://ewr1.vultrobjects.com {
+                header_up Host ewr1.vultrobjects.com
+                header_up -Cookie
+                header_up -Authorization
+                header_down -Set-Cookie
+            }
+        }
+        handle {
+            header Cache-Control "no-store"
+            respond 404
         }
     }
 

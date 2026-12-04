@@ -6,6 +6,7 @@ use DateTimeInterface;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
+use Symfony\Component\Mime\MimeTypes;
 
 /**
  * Where media bytes live — in three roles, so that moving them to object
@@ -61,15 +62,89 @@ final class MediaStorage
     }
 
     /**
-     * A presigned URL for a private file on object storage.
+     * A presigned URL for a private file on object storage, handed to a
+     * browser by the signed route.
      *
      * The expiry is rounded to the hour so the address stays the same for an
      * hour: a browser that sees the same URL again uses its cached image
      * instead of downloading it from the bucket once more.
+     *
+     * Two things are added for the browser's sake:
+     *
+     * - The address is moved under our own host (`media.bucket_proxy`, Caddy
+     *   forwards it to the bucket untouched). A customer whose DNS will not
+     *   resolve the bucket's host (filters, ISP resolvers) otherwise gets
+     *   ERR_NAME_NOT_RESOLVED on every attachment while the dashboard works.
+     *
+     * - Because the bytes are now served from the dashboard's origin, and many
+     *   of them were sent by strangers (inbound attachments, widget uploads),
+     *   the bucket is told how to answer: a type safe to render keeps rendering
+     *   with the content type its extension says (never the one stored with
+     *   the object), anything else is a download. An HTML or SVG file opened
+     *   from here must never run as a page of our site.
      */
     public static function presignedUrl(string $path): string
     {
-        return self::disk()->temporaryUrl($path, now()->startOfHour()->addHours(2));
+        $url = self::disk()->temporaryUrl($path, now()->startOfHour()->addHours(2), self::responseOverrides($path));
+
+        return self::throughBucketProxy($url);
+    }
+
+    /**
+     * Extensions a browser may show in place. Images and media that cannot
+     * carry script, and PDF (its viewer runs outside the page's origin).
+     * SVG is deliberately absent: opened on its own it is a document.
+     */
+    private const INLINE_EXTENSIONS = [
+        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif', 'ico',
+        'mp4', 'm4v', 'mov', 'webm', '3gp',
+        'mp3', 'mpga', 'ogg', 'oga', 'opus', 'm4a', 'wav', 'aac', 'amr', 'flac', 'weba',
+        'pdf', 'txt',
+    ];
+
+    /** @return array<string, string> */
+    private static function responseOverrides(string $path): array
+    {
+        $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+        $type = in_array($extension, self::INLINE_EXTENSIONS, true)
+            ? (MimeTypes::getDefault()->getMimeTypes($extension)[0] ?? null)
+            : null;
+
+        if ($type === null) {
+            return ['ResponseContentDisposition' => 'attachment'];
+        }
+
+        return [
+            'ResponseContentType' => $extension === 'txt' ? 'text/plain; charset=utf-8' : $type,
+            'ResponseContentDisposition' => 'inline',
+        ];
+    }
+
+    /**
+     * Rewrites https://{endpoint}/{bucket}/{root}/… to {proxy}/{bucket}/{root}/….
+     * Only the origin changes: path and query (the signature covers both) stay
+     * byte for byte. Anything that does not have the expected shape is left
+     * alone rather than guessed at.
+     */
+    private static function throughBucketProxy(string $url): string
+    {
+        $proxy = trim((string) config('media.bucket_proxy'), '/');
+        $disk = (array) config('filesystems.disks.'.self::diskName());
+        $endpoint = rtrim((string) ($disk['endpoint'] ?? ''), '/');
+        $bucket = (string) ($disk['bucket'] ?? '');
+
+        if ($proxy === '' || $endpoint === '' || $bucket === '') {
+            return $url;
+        }
+
+        $root = trim((string) ($disk['root'] ?? ''), '/');
+        $prefix = $endpoint.'/'.$bucket.'/'.($root === '' ? '' : $root.'/');
+
+        if (! str_starts_with($url, $prefix)) {
+            return $url;
+        }
+
+        return url($proxy).substr($url, strlen($endpoint));
     }
 
     /**
