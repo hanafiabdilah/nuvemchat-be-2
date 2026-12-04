@@ -17,6 +17,7 @@ use App\Http\Controllers\Api\Admin\AdminInvoiceController;
 use App\Http\Controllers\Api\Admin\AdminLiveController;
 use App\Http\Controllers\Api\Admin\AdminMarketController;
 use App\Http\Controllers\Api\Admin\AdminNumbersController;
+use App\Http\Controllers\Api\Admin\AdminProspectingController;
 use App\Http\Controllers\Api\Admin\AdminPaymentServiceController;
 use App\Http\Controllers\Api\Admin\AdminCouponController;
 use App\Http\Controllers\Api\Admin\AdminPlanController;
@@ -91,6 +92,7 @@ use App\Http\Controllers\Api\Crm\PipelineController;
 use App\Http\Controllers\Api\Crm\SavedViewController;
 use App\Http\Controllers\Api\Crm\SegmentController;
 use App\Http\Controllers\Api\Crm\TaskController as CrmTaskController;
+use App\Http\Controllers\Api\Prospecting\ProspectingController;
 use App\Http\Controllers\Api\EmailVerificationController;
 use App\Http\Controllers\Api\FlowAssistantController;
 use App\Http\Controllers\Api\FlowController;
@@ -714,6 +716,25 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
                 Route::get('/{id}', [CompanyController::class, 'show'])->middleware('permission:companies.view');
                 Route::put('/{id}', [CompanyController::class, 'update'])->middleware('permission:companies.manage');
                 Route::delete('/{id}', [CompanyController::class, 'destroy'])->middleware('permission:companies.manage');
+            });
+            // Prospecting (the `prospecting` plan feature, inside the CRM):
+            // businesses by segment and city from the CNPJ register and
+            // Overture Maps, their websites read for WhatsApp, imported into
+            // the CRM. Paid from the prepaid balance per business delivered;
+            // the throttle only stops a runaway script, not a busy workspace.
+            Route::prefix('prospecting')->middleware(['feature:prospecting', 'permission:prospecting.use'])->group(function () {
+                Route::get('/meta', [ProspectingController::class, 'meta']);
+                Route::get('/cnaes', [ProspectingController::class, 'cnaes']);
+                Route::get('/categories', [ProspectingController::class, 'categories']);
+                Route::get('/municipalities', [ProspectingController::class, 'municipalities']);
+                Route::get('/searches', [ProspectingController::class, 'index']);
+                Route::post('/searches', [ProspectingController::class, 'store'])->middleware('throttle:60,1,prospecting-search');
+                Route::get('/searches/{id}', [ProspectingController::class, 'show'])->whereNumber('id');
+                Route::delete('/searches/{id}', [ProspectingController::class, 'destroy'])->whereNumber('id');
+                Route::get('/searches/{id}/prospects', [ProspectingController::class, 'prospects'])->whereNumber('id');
+                Route::post('/prospects/import', [ProspectingController::class, 'import'])->middleware('permission:companies.manage', 'permission:customers.update');
+                Route::get('/prospects/{id}', [ProspectingController::class, 'prospect'])->whereNumber('id');
+                Route::post('/prospects/{id}/discard', [ProspectingController::class, 'discard'])->whereNumber('id');
             });
             // CRM data out, as CSV.
             Route::get('/crm/export/{entity}', [CrmExportController::class, 'download'])
@@ -1462,6 +1483,8 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
             Route::get('/numbers/test', [AdminNumbersController::class, 'test']);
             Route::get('/numbers/webhook', [AdminNumbersController::class, 'webhook']);
             Route::post('/numbers/webhook', [AdminNumbersController::class, 'registerWebhook']);
+            // Prospecting: proves the CNPJá key and shows its credits.
+            Route::get('/prospecting/test', [AdminProspectingController::class, 'test']);
 
             // WhatsApp message logs + issued OTPs (monitoring).
             Route::get('/whatsapp-logs', [AdminWhatsappLogController::class, 'index']);

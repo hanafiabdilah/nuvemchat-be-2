@@ -18,6 +18,7 @@ use App\Services\Notification\NotificationConfig;
 use App\Services\Notification\NotificationProviderFactory;
 use App\Services\VirtualNumbers\ApiwayNumbersConfig;
 use App\Services\VirtualNumbers\NumberPricing;
+use App\Services\Prospecting\ProspectingConfig;
 use App\Services\Youtube\YoutubeConfig;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -74,6 +75,14 @@ class AdminSettingsController extends Controller
                     // test-connection call supplies.
                     'markup_pct' => NumberPricing::markupPct(),
                     'app_prices' => NumberPricing::appPrices(),
+                ],
+                // Prospecting: the CNPJá key that searches the CNPJ register.
+                'prospecting' => [
+                    'cnpja_api_key_set' => ProspectingConfig::cnpjAvailable(),
+                    'cnpja_api_key_preview' => $this->mask(ProspectingConfig::cnpjaApiKey()),
+                    'enabled' => ProspectingConfig::enabled(),
+                    // Per business delivered, in the platform's base currency.
+                    'price_cents' => ProspectingConfig::basePriceCents(),
                 ],
                 // Legacy alias kept so a Back Office build from before the API Way
                 // rebrand keeps rendering this section. Drop once all clients update.
@@ -221,6 +230,9 @@ class AdminSettingsController extends Controller
             'proxyhub.partner_base_url' => ['nullable', 'url', 'max:255'],
             'proxyhub.partner_token' => ['nullable', 'string', 'max:512'],
 
+            'prospecting' => ['sometimes', 'array'],
+            'prospecting.cnpja_api_key' => ['nullable', 'string', 'max:512'],
+            'prospecting.price_cents' => ['sometimes', 'integer', 'min:0', 'max:100000'],
             'apiway_numbers' => ['sometimes', 'array'],
             'apiway_numbers.base_url' => ['sometimes', 'url', 'max:255'],
             'apiway_numbers.token' => ['nullable', 'string', 'max:512'],
@@ -330,6 +342,16 @@ class AdminSettingsController extends Controller
             }
             if (! empty($apiway['partner_token'])) {
                 Setting::set(ApiwayConfig::KEY_PARTNER_TOKEN, $apiway['partner_token']);
+            }
+        }
+
+        if ($request->has('prospecting')) {
+            // Secret: only replaced when a new value is supplied.
+            if (! empty($validated['prospecting']['cnpja_api_key'])) {
+                Setting::set(ProspectingConfig::KEY_CNPJA_API_KEY, trim((string) $validated['prospecting']['cnpja_api_key']));
+            }
+            if (array_key_exists('price_cents', $validated['prospecting'])) {
+                Setting::set(ProspectingConfig::KEY_PRICE_CENTS, (string) (int) $validated['prospecting']['price_cents']);
             }
         }
 

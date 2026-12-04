@@ -106,6 +106,9 @@ class UserController extends Controller
             // Meta Ads metrics (config meta_ads.enabled). Off, the Integrations
             // card reads "coming soon" and nothing else about it shows.
             'meta_ads' => \App\Services\MetaAds\MetaAdsService::enabled(),
+            // Prospecting (config prospecting.enabled). Off, the CRM tab stays
+            // hidden even for plans that include the feature.
+            'prospecting' => \App\Services\Prospecting\ProspectingConfig::enabled(),
             // TikTok, YouTube and Instagram comments, each off until its
             // platform approves the app (config/social.php).
             ...SocialFeatures::flags(),

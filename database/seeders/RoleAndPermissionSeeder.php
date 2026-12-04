@@ -228,6 +228,10 @@ class RoleAndPermissionSeeder extends Seeder
             // charged to. Owner only by default.
             'insights.view',
             'insights.manage',
+
+            // Prospecting: searches that spend CNPJá credits. Owner only by
+            // default; importing also needs companies.manage + customers.update.
+            'prospecting.use',
         ];
 
         foreach ($permissions as $permission) {

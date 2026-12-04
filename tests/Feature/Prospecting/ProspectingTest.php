@@ -1,0 +1,493 @@
+<?php
+
+use App\Enums\Prospecting\CrawlStatus;
+use App\Enums\Prospecting\ProspectStatus;
+use App\Enums\Prospecting\SearchStatus;
+use App\Models\Company;
+use App\Models\CreditTransaction;
+use App\Models\CreditWallet;
+use App\Models\Customer;
+use App\Models\Prospect;
+use App\Models\ProspectSearch;
+use App\Models\Setting;
+use App\Services\Prospecting\ContactExtractor;
+use App\Services\Prospecting\FoundPlace;
+use App\Services\Prospecting\ProspectingConfig;
+use App\Services\Prospecting\ProspectMerger;
+use App\Services\Prospecting\ProspectPhone;
+use App\Services\Prospecting\Sources\OvertureSource;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Process\PendingProcess;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Process;
+use Tests\Support\CrmFixtures;
+
+/*
+ * Prospecting: two sources searched side by side (the CNPJ register through
+ * CNPJá, Overture Maps through DuckDB), merged into one row per business, each
+ * website read for its WhatsApp, and the chosen ones imported into the CRM.
+ */
+
+uses(RefreshDatabase::class);
+
+const PASSO_FUNDO = 4314100;
+
+/**
+ * A workspace member who may search. Searches are free unless a test sets a
+ * price, so the suites about finding businesses are not about money.
+ */
+function prospectingUser(array $extra = []): App\Models\User
+{
+    Setting::set(ProspectingConfig::KEY_PRICE_CENTS, '0');
+
+    return CrmFixtures::user([...CrmFixtures::EDITOR, 'prospecting.use', ...$extra]);
+}
+
+function fundWallet(App\Models\User $user, int $cents): void
+{
+    CreditWallet::create(['tenant_id' => $user->tenant_id, 'balance_cents' => $cents, 'currency' => 'BRL']);
+}
+
+/** CNPJá answering with these offices, IBGE with Passo Fundo's square, and nothing else. */
+function fakeRegister(array $offices): void
+{
+    Http::fake([
+        'servicodados.ibge.gov.br/*' => Http::response(['type' => 'FeatureCollection', 'features' => [[
+            'type' => 'Feature',
+            'geometry' => ['type' => 'Polygon', 'coordinates' => [[[-52.5, -28.35], [-52.2, -28.35], [-52.2, -28.12], [-52.5, -28.12]]]],
+        ]]]),
+        'api.cnpja.com/office*' => Http::response(['next' => null, 'limit' => 100, 'count' => count($offices), 'records' => $offices]),
+    ]);
+}
+
+/** IBGE's mesh for a square around Passo Fundo. */
+function fakeIbgeMesh(): void
+{
+    Http::fake([
+        'servicodados.ibge.gov.br/*' => Http::response(['type' => 'FeatureCollection', 'features' => [[
+            'type' => 'Feature',
+            'geometry' => ['type' => 'Polygon', 'coordinates' => [[[-52.5, -28.35], [-52.2, -28.35], [-52.2, -28.12], [-52.5, -28.12], [-52.5, -28.35]]]],
+        ]]]),
+    ]);
+}
+
+/** DuckDB answering with these rows, written where the SQL asked. */
+function fakeDuckdb(array $rows): void
+{
+    Process::fake(function (PendingProcess $process) use ($rows) {
+        preg_match("/\) TO '([^']+)'/", (string) $process->input, $m);
+        file_put_contents(str_replace("''", "'", $m[1]), json_encode($rows));
+
+        return Process::result('');
+    });
+}
+
+function cnpjOffice(string $cnpj, array $overrides = []): array
+{
+    return array_replace_recursive([
+        'taxId' => $cnpj,
+        'alias' => 'Byte Informática',
+        'head' => str_ends_with(substr($cnpj, 8, 4), '0001'),
+        'status' => ['id' => 2, 'text' => 'Ativa'],
+        'company' => ['id' => (int) substr($cnpj, 0, 8), 'name' => 'XYZ COMERCIO DE INFORMATICA LTDA', 'size' => ['id' => 1, 'acronym' => 'ME', 'text' => 'Microempresa'], 'simei' => ['optant' => false]],
+        'address' => ['municipality' => PASSO_FUNDO, 'city' => 'Passo Fundo', 'state' => 'RS', 'zip' => '99010000', 'street' => 'Rua Morom', 'number' => '1500', 'district' => 'Centro'],
+        'mainActivity' => ['id' => 4751201, 'text' => 'Comércio varejista especializado de equipamentos e suprimentos de informática'],
+        'phones' => [['area' => '54', 'number' => '33112233'], ['area' => '54', 'number' => '999887766']],
+        'emails' => [['address' => 'contato@byteinfo.com.br', 'domain' => 'byteinfo.com.br']],
+    ], $overrides);
+}
+
+test('phones from every source end up in one spelling', function () {
+    expect(ProspectPhone::fromParts('54', '999887766'))->toBe('5554999887766')
+        ->and(ProspectPhone::normalize('+55 54 9988-7766'))->toBe('5554999887766')
+        ->and(ProspectPhone::normalize('+555499993381'))->toBe('5554999993381')
+        ->and(ProspectPhone::normalize('(54) 3311-2233'))->toBe('555433112233')
+        ->and(ProspectPhone::normalize('99010-000'))->toBeNull()
+        ->and(ProspectPhone::kind('5554999887766'))->toBe(ProspectPhone::MOBILE)
+        ->and(ProspectPhone::kind('555433112233'))->toBe(ProspectPhone::LANDLINE)
+        ->and(ProspectPhone::fromWhatsappLink('https://wa.me/5554999498852?text=oi'))->toBe('5554999498852')
+        ->and(ProspectPhone::fromWhatsappLink('https://api.whatsapp.com/send?phone=5554991466506&text=x'))->toBe('5554991466506');
+});
+
+test('a page gives its WhatsApp links, labelled numbers, profiles and CNPJ — not every digit run', function () {
+    $html = <<<'HTML'
+    <html><body>
+      <a href="https://wa.me/5554999498852">Fale no WhatsApp</a>
+      <a href="/contato">Contato</a>
+      <a href="/produtos">Produtos</a>
+      <a href="https://www.instagram.com/byteinfo/?hl=pt">Insta</a>
+      <a href="https://www.instagram.com/p/ABC123/">a post</a>
+      <a href="https://www.facebook.com/sharer.php?u=x">share</a>
+      <a href="tel:+555433112233">Ligue</a>
+      <a href="https://linktr.ee/byteinfo">links</a>
+      <p>WhatsApp: (54) 99123-4567 · CEP 99010-000 · Pedido 5554123456789</p>
+      <footer>CNPJ 11.222.333/0001-81 — contato@byteinfo.com.br</footer>
+      <script>var x = "whatsapp 54 99999 0000";</script>
+    </body></html>
+    HTML;
+
+    $found = ContactExtractor::extract($html, 'https://byteinfo.com.br/');
+
+    expect(array_column($found['whatsapps'], 'number'))->toEqualCanonicalizing(['5554999498852', '5554991234567'])
+        ->and($found['phones'])->toBe(['555433112233'])
+        ->and($found['socials'])->toBe(['https://instagram.com/byteinfo'])
+        ->and($found['cnpjs'])->toBe(['11222333000181'])
+        ->and($found['emails'])->toBe(['contato@byteinfo.com.br'])
+        ->and($found['next'])->toBe(['https://byteinfo.com.br/contato'])
+        ->and($found['bio'])->toBe(['https://linktr.ee/byteinfo']);
+
+    expect(ContactExtractor::validCnpj('11222333000182'))->toBeFalse();
+});
+
+test('branches of one CNPJ and the listings of the same shop become one business', function () {
+    $head = new FoundPlace('cnpj', '11222333000181', 'Byte Informática', 'XYZ COMERCIO LTDA', '11222333000181', true, postcode: '99010-000', phones: ['555433112233']);
+    $branch = new FoundPlace('cnpj', '11222333000262', 'Byte Informática', 'XYZ COMERCIO LTDA', '11222333000262', false, postcode: '99020-000', phones: ['5554999887766']);
+    $listing = new FoundPlace('overture', 'ov-1', 'Byte Informática', postcode: '99020000', phones: ['5554999887766'], websites: ['https://byteinfo.com.br'], socials: ['https://instagram.com/byteinfo']);
+    $chainA = new FoundPlace('overture', 'ov-2', 'Brunline Informática', phones: ['5554991155970']);
+    $chainB = new FoundPlace('overture', 'ov-3', 'Brunline Informática Ltda', phones: ['555430456033']);
+    $loner = new FoundPlace('overture', 'ov-4', 'Info Center', phones: ['5554988880000'], whatsapps: ['5554988880000']);
+
+    $prospects = (new ProspectMerger)->merge([$head, $branch, $listing, $chainA, $chainB, $loner], 10);
+    $byName = collect($prospects)->keyBy('name');
+
+    expect($prospects)->toHaveCount(3);
+
+    $byte = $byName['Byte Informática'];
+    expect($byte['cnpj_root'])->toBe('11222333')
+        ->and($byte['branches'])->toHaveCount(2)
+        ->and($byte['sources'])->toEqualCanonicalizing(['cnpj', 'overture'])
+        ->and($byte['branches'][1]['overture_id'])->toBe('ov-1')
+        ->and($byte['whatsapp_status'])->toBe('probable')
+        ->and(array_column($byte['socials'], 'url'))->toBe(['https://instagram.com/byteinfo']);
+
+    expect($byName['Brunline Informática']['branches'])->toHaveCount(2)
+        ->and($byName['Brunline Informática']['cnpj_root'])->toBeNull();
+
+    expect($byName['Info Center']['whatsapp_status'])->toBe('confirmed');
+});
+
+test('a phone shared by two companies never joins them', function () {
+    $a = new FoundPlace('cnpj', '11111111000191', 'Loja A', 'A LTDA', '11111111000191', true, phones: ['555433330000']);
+    $b = new FoundPlace('cnpj', '22222222000191', 'Loja B', 'B LTDA', '22222222000191', true, phones: ['555433330000']);
+    $listing = new FoundPlace('overture', 'ov-9', 'Loja A', phones: ['555433330000']);
+
+    $prospects = (new ProspectMerger)->merge([$a, $b, $listing], 10);
+
+    expect(collect($prospects)->pluck('cnpj_root')->filter()->sort()->values()->all())->toBe(['11111111', '22222222']);
+});
+
+test('one WhatsApp for every unit, or one per unit', function () {
+    $a = new FoundPlace('cnpj', '33333333000191', 'Rede X', 'X LTDA', '33333333000191', true, phones: ['5554911110000']);
+    $b = new FoundPlace('cnpj', '33333333000272', 'Rede X', 'X LTDA', '33333333000272', false, phones: ['5554922220000']);
+    $c = new FoundPlace('cnpj', '44444444000191', 'Rede Y', 'Y LTDA', '44444444000191', true, phones: ['5554933330000']);
+    $d = new FoundPlace('cnpj', '44444444000272', 'Rede Y', 'Y LTDA', '44444444000272', false, phones: ['5554933330000']);
+
+    $prospects = collect((new ProspectMerger)->merge([$a, $b, $c, $d], 10))->keyBy('name');
+
+    expect($prospects['Rede X']['whatsapp_scope'])->toBe('per_branch')
+        ->and($prospects['Rede Y']['whatsapp_scope'])->toBe('single');
+});
+
+test('the Overture SQL only ever carries checked values', function () {
+    $sql = (new OvertureSource)->sql(['computer_store', "x'; DROP"], [-52.5, -28.35, -52.2, -28.12], 300, "/tmp/it's.json");
+
+    expect($sql)->toContain("list_has_any(taxonomy.hierarchy, ['computer_store','x'])")
+        ->and($sql)->toContain('bbox.xmin BETWEEN -52.500000 AND -52.200000')
+        ->and($sql)->toContain("TO '/tmp/it''s.json'")
+        ->and($sql)->toContain('release/2026-11-18.0/theme=places/type=place/*');
+});
+
+test('a search runs both sources, merges, reads websites and finishes', function () {
+    config(['prospecting.enabled' => true]);
+    Setting::set(ProspectingConfig::KEY_CNPJA_API_KEY, 'cnpja-key');
+    $user = prospectingUser();
+
+    Http::fake([
+        'servicodados.ibge.gov.br/*' => Http::response(['type' => 'FeatureCollection', 'features' => [[
+            'type' => 'Feature',
+            'geometry' => ['type' => 'Polygon', 'coordinates' => [[[-52.5, -28.35], [-52.2, -28.35], [-52.2, -28.12], [-52.5, -28.12]]]],
+        ]]]),
+        'api.cnpja.com/office*' => Http::response([
+            'next' => null,
+            'limit' => 100,
+            'count' => 2,
+            'records' => [
+                cnpjOffice('11222333000181'),
+                cnpjOffice('55666777000108', [
+                    'alias' => '',
+                    'company' => ['id' => 55666777, 'name' => 'ANTONIO SILVA 12345678900', 'simei' => ['optant' => true]],
+                    'phones' => [['area' => '54', 'number' => '991000000']],
+                    'emails' => [['address' => 'antonio@gmail.com', 'domain' => 'gmail.com']],
+                ]),
+            ],
+        ]),
+        'byteinfo.com.br/robots.txt' => Http::response("User-agent: *\nDisallow: /admin"),
+        'byteinfo.com.br/contato' => Http::response('<html><body><a href="https://wa.me/5554999000111">Zap</a></body></html>', 200, ['Content-Type' => 'text/html']),
+        'byteinfo.com.br*' => Http::response('<html><body><a href="/contato">Fale conosco</a><a href="https://instagram.com/byteinfo">ig</a></body></html>', 200, ['Content-Type' => 'text/html']),
+    ]);
+
+    fakeDuckdb([
+        ['id' => 'ov-1', 'name' => 'Byte Informática', 'category' => 'computer_store', 'confidence' => 0.9, 'websites' => ['https://byteinfo.com.br'], 'socials' => [], 'emails' => null, 'phones' => ['+5554999887766'], 'brand' => null, 'addresses' => [['freeform' => 'Rua Morom, 1500', 'locality' => 'Passo Fundo', 'postcode' => '99010-000', 'region' => 'BR-RS', 'country' => 'BR']], 'lng' => -52.4, 'lat' => -28.26],
+        ['id' => 'ov-2', 'name' => 'Vtek Soluções em TI', 'category' => 'it_service_and_computer_repair', 'confidence' => 0.1, 'websites' => ['https://wa.me/5554999498852'], 'socials' => ['https://www.facebook.com/434089000007410'], 'emails' => null, 'phones' => ['+5554999498852'], 'brand' => null, 'addresses' => [['locality' => 'Passo Fundo', 'region' => 'RS', 'country' => 'BR']], 'lng' => -52.41, 'lat' => -28.25],
+    ]);
+
+    $response = $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'Loja de informática',
+        'municipality_id' => PASSO_FUNDO,
+        'cnaes' => ['4751201'],
+        'categories' => ['computer_store', 'it_service_and_computer_repair'],
+    ])->assertCreated();
+
+    $search = ProspectSearch::find($response->json('data.id'));
+
+    expect($search->status)->toBe(SearchStatus::Completed)
+        ->and($search->stats['prospects'])->toBe(3)
+        ->and($search->stats['whatsapp_confirmed'])->toBe(2);
+
+    Http::assertSent(fn ($request) => str_contains($request->url(), 'api.cnpja.com/office')
+        && $request->header('Authorization')[0] === 'cnpja-key'
+        && $request['mainActivity.id.in'] === '4751201'
+        && $request['address.municipality.in'] === (string) PASSO_FUNDO
+        && $request['status.id.in'] === '2');
+
+    $byte = Prospect::where('cnpj_root', '11222333')->first();
+    expect($byte->sources)->toEqualCanonicalizing(['cnpj', 'overture'])
+        ->and($byte->crawl_status)->toBe(CrawlStatus::Done)
+        ->and($byte->whatsapp_status->value)->toBe('confirmed')
+        ->and($byte->whatsapps[0])->toMatchArray(['number' => '5554999000111', 'status' => 'confirmed', 'evidence' => 'https://byteinfo.com.br/contato'])
+        ->and(collect($byte->whatsapps)->firstWhere('number', '5554999887766')['status'])->toBe('probable')
+        ->and(array_column($byte->socials, 'url'))->toBe(['https://instagram.com/byteinfo']);
+
+    $vtek = Prospect::where('name', 'Vtek Soluções em TI')->first();
+    expect($vtek->cnpj_root)->toBeNull()
+        ->and($vtek->whatsapp_status->value)->toBe('confirmed')
+        ->and($vtek->crawl_status)->toBe(CrawlStatus::Skipped);
+
+    $mei = Prospect::where('cnpj_root', '55666777')->first();
+    expect($mei->is_mei)->toBeTrue()
+        ->and($mei->name)->toBe('ANTONIO SILVA 12345678900')
+        ->and($mei->websites)->toBe([]);
+
+    $list = $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}/prospects?whatsapp[]=confirmed")->assertOk();
+    expect($list->json('data'))->toHaveCount(2);
+});
+
+test('a source that fails is a warning, not a failed search', function () {
+    config(['prospecting.enabled' => true]);
+    Setting::set(ProspectingConfig::KEY_CNPJA_API_KEY, 'expired');
+    $user = prospectingUser();
+
+    Http::fake([
+        'servicodados.ibge.gov.br/*' => Http::response(['type' => 'FeatureCollection', 'features' => [['type' => 'Feature', 'geometry' => ['type' => 'Polygon', 'coordinates' => [[[-52.5, -28.35], [-52.2, -28.12]]]]]]]),
+        'api.cnpja.com/*' => Http::response(['message' => 'Unauthorized'], 401),
+    ]);
+    fakeDuckdb([
+        ['id' => 'ov-9', 'name' => 'Loja Sem CNPJ', 'category' => 'computer_store', 'confidence' => 0.5, 'websites' => null, 'socials' => null, 'emails' => null, 'phones' => ['+5554988887777'], 'brand' => null, 'addresses' => [], 'lng' => -52.4, 'lat' => -28.2],
+    ]);
+
+    $response = $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'informática',
+        'municipality_id' => PASSO_FUNDO,
+        'cnaes' => ['4751201'],
+        'categories' => ['computer_store'],
+    ])->assertCreated();
+
+    $search = ProspectSearch::find($response->json('data.id'));
+
+    expect($search->status)->toBe(SearchStatus::Completed)
+        ->and($search->stats['warnings'])->toBe(['cnpj_unauthorized'])
+        ->and($search->prospects()->count())->toBe(1);
+});
+
+test('a radius keeps Overture places inside the circle', function () {
+    config(['prospecting.enabled' => true]);
+    $user = prospectingUser();
+    fakeIbgeMesh();
+    fakeDuckdb([
+        ['id' => 'near', 'name' => 'Perto', 'category' => 'computer_store', 'confidence' => 0.5, 'phones' => ['+5554988887777'], 'addresses' => [], 'lng' => -52.40, 'lat' => -28.26],
+        ['id' => 'far', 'name' => 'Longe', 'category' => 'computer_store', 'confidence' => 0.5, 'phones' => ['+5554988886666'], 'addresses' => [], 'lng' => -52.25, 'lat' => -28.14],
+    ]);
+
+    $response = $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'informática',
+        'municipality_id' => PASSO_FUNDO,
+        'categories' => ['computer_store'],
+        'radius_km' => 3,
+        'center_lat' => -28.26,
+        'center_lng' => -52.40,
+    ])->assertCreated();
+
+    expect(Prospect::where('prospect_search_id', $response->json('data.id'))->pluck('name')->all())->toBe(['Perto']);
+    expect(ProspectSearch::find($response->json('data.id'))->stats['warnings'])->toBe(['cnpj_not_configured']);
+});
+
+test('prospects the workspace already knows are marked, and importing skips them', function () {
+    $user = prospectingUser(['customers.update']);
+    Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Cliente antigo', 'phone' => '5554988887777', 'status' => 'customer']);
+
+    $search = ProspectSearch::create([
+        'tenant_id' => $user->tenant_id, 'user_id' => $user->id, 'query' => 'x', 'municipality_id' => PASSO_FUNDO,
+        'municipality_name' => 'Passo Fundo', 'uf' => 'RS', 'max_results' => 50, 'status' => SearchStatus::Completed,
+    ]);
+    $known = Prospect::create(['tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'name' => 'Conhecida', 'sources' => ['overture'],
+        'phones' => [['number' => '5554988887777', 'kind' => 'mobile', 'sources' => ['overture']]], 'status' => ProspectStatus::New, 'crawl_status' => CrawlStatus::Skipped]);
+    $fresh = Prospect::create(['tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'name' => 'Nova Loja', 'sources' => ['cnpj'], 'cnpj' => '11222333000181', 'cnpj_root' => '11222333',
+        'category' => 'Informática', 'city' => 'Passo Fundo', 'uf' => 'RS',
+        'phones' => [['number' => '5554977776666', 'kind' => 'mobile', 'sources' => ['cnpj']]],
+        'whatsapps' => [['number' => '5554977776666', 'status' => 'confirmed', 'sources' => ['website'], 'evidence' => 'https://x.com.br']],
+        'websites' => [['url' => 'https://novaloja.com.br', 'domain' => 'novaloja.com.br', 'sources' => ['overture']]],
+        'status' => ProspectStatus::New, 'crawl_status' => CrawlStatus::Done]);
+
+    app(App\Services\Prospecting\KnownProspects::class)->mark($user->tenant_id, [$known, $fresh]);
+
+    expect($known->fresh()->status)->toBe(ProspectStatus::Known)
+        ->and($known->fresh()->known)->toMatchArray(['type' => 'customer', 'reason' => 'phone'])
+        ->and($fresh->fresh()->status)->toBe(ProspectStatus::New);
+
+    $this->actingAs($user)->postJson('/api/prospecting/prospects/import', ['ids' => [$known->id, $fresh->id]])
+        ->assertOk()
+        ->assertJsonPath('data.imported', 1)
+        ->assertJsonPath('data.skipped', 1);
+
+    $company = Company::where('name', 'Nova Loja')->first();
+    expect($company->domain)->toBe('novaloja.com.br')
+        ->and($company->phone)->toBe('5554977776666')
+        ->and($company->address)->toBe('Passo Fundo/RS');
+
+    $customer = Customer::where('company_id', $company->id)->first();
+    expect($customer->status->value)->toBe('prospect')
+        ->and($customer->source)->toBe('prospecting')
+        ->and($customer->phone)->toBe('5554977776666')
+        ->and($fresh->fresh()->status)->toBe(ProspectStatus::Imported);
+});
+
+test('searches are the workspace\'s own, need a city and something to search, and stop when switched off', function () {
+    $user = prospectingUser();
+    $stranger = prospectingUser();
+
+    $this->actingAs($user)->postJson('/api/prospecting/searches', ['query' => 'x', 'municipality_id' => PASSO_FUNDO, 'cnaes' => ['4751201']])
+        ->assertStatus(503);
+
+    config(['prospecting.enabled' => true]);
+    $this->actingAs($user)->postJson('/api/prospecting/searches', ['query' => 'x', 'municipality_id' => 1, 'cnaes' => ['9999999']])
+        ->assertJsonValidationErrors(['municipality_id', 'cnaes.0']);
+    $this->actingAs($user)->postJson('/api/prospecting/searches', ['query' => 'x', 'municipality_id' => PASSO_FUNDO])
+        ->assertJsonValidationErrors(['cnaes']);
+
+    $search = ProspectSearch::create([
+        'tenant_id' => $stranger->tenant_id, 'user_id' => $stranger->id, 'query' => 'x', 'municipality_id' => PASSO_FUNDO,
+        'municipality_name' => 'Passo Fundo', 'uf' => 'RS', 'max_results' => 50, 'status' => SearchStatus::Completed,
+    ]);
+    $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}")->assertNotFound();
+
+    $noPermission = CrmFixtures::user(CrmFixtures::EDITOR);
+    $this->actingAs($noPermission)->getJson('/api/prospecting/searches')->assertForbidden();
+});
+
+test('the pickers search CNAEs, map categories and cities by any word', function () {
+    $user = prospectingUser();
+
+    expect(collect($this->actingAs($user)->getJson('/api/prospecting/cnaes?q=informatica varejista')->json('data'))->pluck('id'))->toContain('4751201')
+        ->and(collect($this->actingAs($user)->getJson('/api/prospecting/categories?q=computer store')->json('data'))->pluck('id'))->toContain('computer_store')
+        ->and($this->actingAs($user)->getJson('/api/prospecting/municipalities?q=passo fundo')->json('data.0'))->toBe(['id' => PASSO_FUNDO, 'name' => 'Passo Fundo', 'uf' => 'RS']);
+});
+
+test('a search charges its cap up front and gives back what it did not deliver', function () {
+    config(['prospecting.enabled' => true]);
+    $user = prospectingUser();
+    Setting::set(ProspectingConfig::KEY_PRICE_CENTS, '10');
+    Setting::set(ProspectingConfig::KEY_CNPJA_API_KEY, 'cnpja-key');
+    fundWallet($user, 1000);
+    Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Já cliente', 'phone' => '5554991000000', 'status' => 'customer']);
+
+    fakeRegister([
+        cnpjOffice('11222333000181'),
+        cnpjOffice('55666777000108', ['alias' => 'Cliente Antigo', 'phones' => [['area' => '54', 'number' => '991000000']], 'emails' => []]),
+    ]);
+    fakeDuckdb([]);
+
+    $response = $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'informática', 'municipality_id' => PASSO_FUNDO, 'cnaes' => ['4751201'], 'max_results' => 50,
+    ])->assertCreated();
+
+    $search = ProspectSearch::find($response->json('data.id'));
+
+    // 50 × R$ 0,10 charged; one new business delivered, the customer is not billed.
+    expect($search->charged_cents)->toBe(500)
+        ->and($search->billed_count)->toBe(1)
+        ->and($search->refunded_cents)->toBe(490)
+        ->and(CreditWallet::where('tenant_id', $user->tenant_id)->value('balance_cents'))->toBe(990)
+        ->and(CreditTransaction::where('reference', 'prospecting:search:'.$search->id)->value('amount_cents'))->toBe(-500)
+        ->and(CreditTransaction::where('reference', 'reversal:prospecting:search:'.$search->id)->value('amount_cents'))->toBe(490);
+
+    $response->assertJsonPath('data.billing.price_cents', 10);
+});
+
+test('a balance that does not cover the cap stops the search before anything exists', function () {
+    config(['prospecting.enabled' => true]);
+    $user = prospectingUser();
+    Setting::set(ProspectingConfig::KEY_PRICE_CENTS, '10');
+    fundWallet($user, 300);
+
+    $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'informática', 'municipality_id' => PASSO_FUNDO, 'categories' => ['computer_store'], 'max_results' => 100,
+    ])->assertStatus(422)
+        ->assertJsonPath('code', 'insufficient_credit')
+        ->assertJsonPath('required_cents', 1000)
+        ->assertJsonPath('shortfall_cents', 700);
+
+    expect(ProspectSearch::count())->toBe(0);
+
+    $this->actingAs($user)->getJson('/api/prospecting/meta')
+        ->assertJsonPath('data.price_cents', 10)
+        ->assertJsonPath('data.balance_cents', 300);
+});
+
+test('a search that finds nothing at all is refunded in full', function () {
+    config(['prospecting.enabled' => true]);
+    $user = prospectingUser();
+    Setting::set(ProspectingConfig::KEY_PRICE_CENTS, '10');
+    fundWallet($user, 1000);
+    Http::fake(['servicodados.ibge.gov.br/*' => Http::response([], 500)]);
+
+    $response = $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'informática', 'municipality_id' => PASSO_FUNDO, 'categories' => ['computer_store'], 'max_results' => 40,
+    ])->assertCreated();
+
+    $search = ProspectSearch::find($response->json('data.id'));
+
+    expect($search->status)->toBe(SearchStatus::Failed)
+        ->and($search->refunded_cents)->toBe(400)
+        ->and(CreditWallet::where('tenant_id', $user->tenant_id)->value('balance_cents'))->toBe(1000);
+});
+
+test('there is no daily cap on searches, and the workspace picks how many businesses', function () {
+    config(['prospecting.enabled' => true]);
+    $user = prospectingUser();
+    fakeIbgeMesh();
+    fakeDuckdb([]);
+
+    foreach (range(1, 25) as $i) {
+        // A second apart, as a person works — the platform's general
+        // per-second flood stop is not what this is about.
+        $this->travel(2)->seconds();
+
+        $this->actingAs($user)->postJson('/api/prospecting/searches', [
+            'query' => "busca {$i}", 'municipality_id' => PASSO_FUNDO, 'categories' => ['computer_store'], 'max_results' => 2000,
+        ])->assertCreated();
+    }
+
+    expect(ProspectSearch::count())->toBe(25)
+        ->and(ProspectSearch::first()->max_results)->toBe(2000);
+});
+
+test('map categories are found by their Portuguese name', function () {
+    $user = prospectingUser();
+
+    $ids = fn (string $q) => collect($this->actingAs($user)->getJson('/api/prospecting/categories?q='.urlencode($q))->json('data'))->pluck('id')->all();
+
+    expect($ids('padaria')[0])->toBe('bakery')
+        ->and($ids('loja de informatica'))->toContain('computer_store')
+        ->and($ids('clínica odontológica'))->toContain('dental_clinic')
+        ->and($ids('computer store'))->toContain('computer_store');
+});

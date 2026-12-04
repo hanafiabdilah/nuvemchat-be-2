@@ -120,6 +120,15 @@ enum Feature: string
     case AiInsights = 'ai_insights';
 
     /**
+     * Prospecting: finding businesses by segment and city in the CNPJ
+     * register and Overture Maps, reading each one's website for its WhatsApp
+     * and social profiles, and importing the chosen ones into the CRM. Every
+     * search spends CNPJá credits the platform pays for, so no plan has it
+     * until somebody ticks it in the Back Office. Needs `crm` to import.
+     */
+    case Prospecting = 'prospecting';
+
+    /**
      * The add-ons that used to come with `chat` and were split out of it. A
      * plan that has `chat` keeps all of them unless someone turns one off —
      * the migration that introduced them granted them that way.
@@ -156,6 +165,7 @@ enum Feature: string
             self::Campaigns => 'Campaigns',
             self::MetaAds => 'Meta Ads metrics',
             self::AiInsights => 'AI conversation reports',
+            self::Prospecting => 'Prospecting',
         };
     }
 
@@ -178,6 +188,7 @@ enum Feature: string
             self::Campaigns => 'Broadcast campaigns, and sending one message to conversations picked in the inbox. Needs `chat`.',
             self::MetaAds => 'Connects the workspace\'s Meta ad accounts and reads the cost of each ad, for ad spend, cost per lead and ROAS in Statistics → Sales and in the operation summary on WhatsApp. Needs `statistics`.',
             self::AiInsights => 'Every resolved conversation is read once by an AI analyst: reviews of each attendant with improvement tips, potential versus lost sales with the reasons, and each customer\'s preferences. Runs on the workspace\'s own AI key or one it rents (charged to its balance).',
+            self::Prospecting => 'Finds businesses by segment and city in the CNPJ register (Brazil) and Overture Maps, reads each one\'s website for its WhatsApp and social profiles, and imports the chosen ones into the CRM as companies. Needs `crm`.',
         };
     }
 }
