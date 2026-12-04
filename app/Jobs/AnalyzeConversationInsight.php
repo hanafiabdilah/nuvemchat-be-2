@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Exceptions\Billing\CreditExhaustedException;
+use App\Exceptions\Insights\InsightReadingException;
 use App\Models\Conversation;
 use App\Services\Insights\ConversationAnalyzer;
 use Illuminate\Bus\Queueable;
@@ -59,6 +60,25 @@ class AnalyzeConversationInsight implements ShouldQueue
             Log::info('AnalyzeConversationInsight: balance empty, left for the sweep', [
                 'conversation_id' => $this->conversationId,
             ]);
+        } catch (InsightReadingException $e) {
+            // "Not now" from the provider: back in the queue on its clock.
+            // Anything else is final for this conversation as it is — the
+            // second try of this job would pay for the same answer again.
+            if ($e->kind === InsightReadingException::RETRY && $this->attempts() < $this->tries) {
+                $this->release($e->retryAfter ?? 60);
+
+                return;
+            }
+
+            Log::warning('AnalyzeConversationInsight: conversation not read', [
+                'conversation_id' => $this->conversationId,
+                'reason' => $e->reason,
+                'error' => $e->getMessage(),
+            ]);
+
+            if ($e->kind !== InsightReadingException::CONTENT) {
+                ConversationAnalyzer::markFailed($this->conversationId, $e->reason);
+            }
         } finally {
             $lock->release();
         }

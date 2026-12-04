@@ -9,4 +9,5 @@ return [
     'nothing_to_read' => 'Tidak ada percakapan di periode ini yang cocok dengan filter.',
     'too_many' => 'Periode ini punya :count percakapan; satu analisis membaca paling banyak :cap. Pilih periode yang lebih pendek atau persempit filternya.',
     'enable_needs_business' => 'Jelaskan apa yang dijual bisnis Anda sebelum menyalakan laporan.',
+    'analyst_setup_failed' => 'Layanan AI belum bisa menyiapkan analis saat ini. Tidak ada biaya yang ditagih. Coba lagi beberapa menit lagi; kalau terus terjadi, hubungi support.',
 ];

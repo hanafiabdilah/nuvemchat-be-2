@@ -9,6 +9,7 @@ use App\Enums\Message\SenderType;
 use App\Events\InsightAuditUpdated;
 use App\Exceptions\Billing\CreditExhaustedException;
 use App\Exceptions\Insights\InsightAuditRunningException;
+use App\Exceptions\Insights\InsightReadingException;
 use App\Exceptions\UserFacingException;
 use App\Jobs\FinishInsightAudit;
 use App\Jobs\RunInsightAuditReadings;
@@ -23,6 +24,7 @@ use App\Services\Credits\CreditPricing;
 use Carbon\Carbon;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
@@ -231,6 +233,14 @@ class InsightAuditService
         // An empty balance behind a rented key stops the run before it starts.
         $setting = $this->analyst->assertReady($tenant);
 
+        // So does an analyst the AI service would not set up: said here, on
+        // the button, before a single conversation is paid for.
+        try {
+            $this->analyst->prepare($setting);
+        } catch (InsightReadingException $e) {
+            throw new UserFacingException(__('insights.analyst_setup_failed'), 502, 'insights_analyst_setup_failed');
+        }
+
         return DB::transaction(function () use ($user, $tenant, $setting, $criteria) {
             // Locks the workspace's runs so two clicks cannot both start one.
             $running = InsightAudit::where('tenant_id', $tenant->id)
@@ -360,6 +370,11 @@ class InsightAuditService
             ->selectRaw('SUM(COALESCE(LENGTH(body), 0)) + COUNT(*) * 40 as chars')
             ->value('chars');
 
+        // What readings like these really cost in this workspace, once there
+        // are enough of them: the instructions, the knowledge, the effort and
+        // the model's thinking all weigh more than a token count can guess.
+        $measured = $this->measuredCostPerReading($setting);
+
         $promptTokens = (int) ceil(mb_strlen($this->analyst->systemPrompt($setting)) / 3.5) + 2000;
         $transcriptTokens = (int) ceil($chars / 3.5) + $toAnalyze * 300;
         $outputTokens = $toAnalyze * (int) config('insights.estimate.output_tokens_per_conversation', 1500);
@@ -370,7 +385,7 @@ class InsightAuditService
         $outputUsd = $outputTokens / 1_000_000 * $prices['output'];
         $reportUsd = (config('insights.estimate.report_input_tokens', 15000) / 1_000_000 * $prices['input'])
             + (config('insights.estimate.report_output_tokens', 3000) / 1_000_000 * $prices['output']);
-        $costUsd = round($inputUsd + $outputUsd + $reportUsd, 4);
+        $costUsd = round(($measured !== null ? $measured * count($toRead) : $inputUsd + $outputUsd) + $reportUsd, 4);
 
         $currency = $setting->tenant?->currency() ?? 'BRL';
         $cents = $setting->isRented()
@@ -386,6 +401,27 @@ class InsightAuditService
             'currency' => $cents !== null ? $currency : null,
             'rented' => $setting->isRented(),
         ];
+    }
+
+    /**
+     * Average real cost of the workspace's recent readings with this model and
+     * the current instructions — null until there are enough to mean
+     * something. Includes the retries a reading needed, which is right: they
+     * are part of what a reading costs.
+     */
+    private function measuredCostPerReading(InsightSetting $setting): ?float
+    {
+        $costs = ConversationInsight::query()
+            ->where('tenant_id', $setting->tenant_id)
+            ->where('status', ConversationInsight::STATUS_DONE)
+            ->where('model', $setting->model)
+            ->where('prompt_version', InsightAnalyst::PROMPT_VERSION)
+            ->whereNotNull('cost_usd')
+            ->orderByDesc('analyzed_at')
+            ->limit(50)
+            ->pluck('cost_usd');
+
+        return $costs->count() >= 5 ? (float) $costs->avg() : null;
     }
 
     /**
@@ -448,6 +484,18 @@ class InsightAuditService
             return;
         }
 
+        // The provider asked this workspace's key to wait: every lane waits,
+        // not only the one that was told.
+        $pausedUntil = (int) Cache::get(self::pauseKey($audit->tenant_id), 0);
+
+        if ($pausedUntil > time() && config('queue.connections.'.config('queue.default').'.driver') !== 'sync') {
+            RunInsightAuditReadings::dispatch($auditId)
+                ->onQueue(config('insights.queue'))
+                ->delay(now()->addSeconds($pausedUntil - time()));
+
+            return;
+        }
+
         $row = DB::transaction(function () use ($auditId) {
             $row = InsightAuditConversation::where('insight_audit_id', $auditId)
                 ->where('status', InsightAuditConversation::PENDING)
@@ -487,6 +535,36 @@ class InsightAuditService
             $this->failPending($audit, 'credit_exhausted');
             $status = InsightAuditConversation::FAILED;
             $error = 'credit_exhausted';
+        } catch (InsightReadingException $e) {
+            if ($e->kind === InsightReadingException::RETRY && $this->retryLater($audit, $row, $e)) {
+                return;
+            }
+
+            if ($e->kind === InsightReadingException::STOP) {
+                // Nothing else in this run can succeed: stop it with the reason
+                // on screen rather than paying for readings that cannot work.
+                $row->update(['status' => InsightAuditConversation::FAILED, 'error' => $e->reason]);
+                InsightAudit::whereKey($auditId)->increment('failed');
+                $this->stop($audit, $e->reason);
+
+                return;
+            }
+
+            Log::warning('InsightAuditService: a conversation could not be read', [
+                'audit_id' => $auditId,
+                'conversation_id' => $row->conversation_id,
+                'reason' => $e->reason,
+                'error' => $e->getMessage(),
+            ]);
+
+            // A content failure is already recorded on the conversation by
+            // read(), with the key that keeps it from being paid for again.
+            $status = InsightAuditConversation::FAILED;
+            $error = $e->reason;
+
+            if ($e->kind === InsightReadingException::RETRY) {
+                ConversationAnalyzer::markFailed($row->conversation_id, $e->reason);
+            }
         } catch (\Throwable $e) {
             Log::warning('InsightAuditService: a conversation could not be read', [
                 'audit_id' => $auditId,
@@ -520,6 +598,68 @@ class InsightAuditService
             RunInsightAuditReadings::dispatch($auditId)->onQueue(config('insights.queue'));
         } else {
             $this->finishIfSettled($audit);
+        }
+    }
+
+    /** Tries per reading when the provider says "not now". */
+    private const RETRIES_PER_READING = 3;
+
+    /**
+     * Put the reading back in the queue for when the provider said to come
+     * back — a bounded number of times. False when it has used them up.
+     */
+    private function retryLater(InsightAudit $audit, InsightAuditConversation $row, InsightReadingException $e): bool
+    {
+        $key = "insights:audit-retry:{$row->id}";
+        $tries = (int) Cache::get($key, 0);
+
+        // ⚠️ A sync queue has no "later": a delayed job runs at once, and the
+        // pause would dispatch it again, forever. There it fails instead.
+        if ($tries >= self::RETRIES_PER_READING || config('queue.connections.'.config('queue.default').'.driver') === 'sync') {
+            Cache::forget($key);
+
+            return false;
+        }
+
+        Cache::put($key, $tries + 1, now()->addHour());
+        $row->update(['status' => InsightAuditConversation::PENDING]);
+
+        $wait = $e->retryAfter ?? 30;
+        Cache::put(self::pauseKey($audit->tenant_id), time() + $wait, now()->addSeconds($wait + 5));
+
+        Log::info('InsightAuditService: the provider asked to wait, reading again later', [
+            'audit_id' => $audit->id,
+            'conversation_id' => $row->conversation_id,
+            'reason' => $e->reason,
+            'retry_after' => $e->retryAfter,
+            'try' => $tries + 1,
+        ]);
+
+        RunInsightAuditReadings::dispatch($audit->id)
+            ->onQueue(config('insights.queue'))
+            ->delay(now()->addSeconds($wait));
+
+        return true;
+    }
+
+    private static function pauseKey(int $tenantId): string
+    {
+        return "insights:paused-until:{$tenantId}";
+    }
+
+    /**
+     * End a run that cannot go on: the rest of it is marked not read, and the
+     * reason is what the page says. Whatever was read stays on the record.
+     */
+    public function stop(InsightAudit $audit, string $reason): void
+    {
+        $updated = InsightAudit::whereKey($audit->id)
+            ->whereIn('status', [InsightAudit::STATUS_RUNNING, InsightAudit::STATUS_SUMMARIZING])
+            ->update(['status' => InsightAudit::STATUS_FAILED, 'error' => $reason, 'finished_at' => now()]);
+
+        if ($updated === 1) {
+            $this->failPending($audit, $reason);
+            $this->broadcast($audit->refresh());
         }
     }
 

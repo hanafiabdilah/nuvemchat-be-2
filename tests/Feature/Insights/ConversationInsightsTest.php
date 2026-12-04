@@ -16,7 +16,6 @@ use App\Models\Connection;
 use App\Models\Contact;
 use App\Models\ContactInsight;
 use App\Models\Conversation;
-use App\Models\ConversationInsight;
 use App\Models\ConversationInsightAgent;
 use App\Models\ConversationInsightIssue;
 use App\Models\CreditTransaction;
@@ -177,10 +176,10 @@ function insightsAnswer(Conversation $conversation, ?User $agent, array $overrid
             ] : null,
             // A quote that is not in the message it cites: no proof, dropped.
             ['category' => 'tone', 'caused_by' => 'human', 'severity' => 'low',
-             'message_ids' => ["m_{$customerMessage}"], 'quote' => 'something nobody said', 'what_should_have_happened' => 'x'],
+                'message_ids' => ["m_{$customerMessage}"], 'quote' => 'something nobody said', 'what_should_have_happened' => 'x'],
             // A message that is not in this conversation: dropped.
             ['category' => 'wrong_fact', 'caused_by' => 'ai_agent', 'severity' => 'high',
-             'message_ids' => ['m_999999'], 'quote' => 'R$ 150', 'what_should_have_happened' => 'x'],
+                'message_ids' => ['m_999999'], 'quote' => 'R$ 150', 'what_should_have_happened' => 'x'],
         ])),
         'suggested_follow_up' => '',
         'sentiment_at_end' => 'negative',
@@ -295,14 +294,19 @@ test('the analyst agent carries the business and the agents rules, with handoff 
     fakeAnalystRun(insightsAnswer($conversation, $agent));
     app(ConversationAnalyzer::class)->analyze($conversation);
 
+    // The update never carries externalId: the hub refused the whole PATCH
+    // over it on Dec 3, and every run went out on a stale prompt.
     Http::assertSent(fn ($request) => $request->method() === 'PATCH'
         && str_contains($request['systemPrompt'], 'Nunca prometa entrega no mesmo dia.')
         && str_contains($request['systemPrompt'], 'A sale counts when: Pix pago')
-        && $request['handoffRules']['autoDetectHumanRequest'] === false);
+        && $request['handoffRules']['autoDetectHumanRequest'] === false
+        && ! array_key_exists('externalId', $request->data()));
 
+    // Knowledge is packed into as few items as fit (the hub reads only 30).
     Http::assertSent(fn ($request) => $request->method() === 'POST'
         && str_ends_with($request->url(), '/agents/hub-analyst-1/knowledge')
-        && $request['title'] === '[Sofia] Preços');
+        && $request['title'] === 'Workspace knowledge (1/1)'
+        && str_contains($request['content'], "## [Sofia] Preços\nPlano mensal: R$ 150."));
 });
 
 test('a payment the platform recorded makes it a sale, whatever the chat looked like', function () {

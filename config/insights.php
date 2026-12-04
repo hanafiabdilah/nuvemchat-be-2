@@ -49,8 +49,13 @@ return [
         'review_effort' => env('INSIGHTS_REVIEW_EFFORT', 'low'),
         'review_max_tokens' => (int) env('INSIGHTS_REVIEW_MAX_TOKENS', 8000),
         'review_max_tokens_retry' => (int) env('INSIGHTS_REVIEW_MAX_TOKENS_RETRY', 16000),
+        // High effort thinks before it writes, and thinking counts toward the
+        // limit: 32,000 leaves room for both. Only what is produced is billed.
+        // The hub has no HTTP timeout of its own, so ours is the one that
+        // ends a report call — below FinishInsightAudit::$timeout (600 s).
         'report_effort' => env('INSIGHTS_REPORT_EFFORT', 'high'),
-        'report_max_tokens' => (int) env('INSIGHTS_REPORT_MAX_TOKENS', 16000),
+        'report_max_tokens' => (int) env('INSIGHTS_REPORT_MAX_TOKENS', 32000),
+        'report_timeout' => (int) env('INSIGHTS_REPORT_TIMEOUT', 540),
         'summary_effort' => env('INSIGHTS_SUMMARY_EFFORT', 'medium'),
         'summary_max_tokens' => (int) env('INSIGHTS_SUMMARY_MAX_TOKENS', 6000),
     ],

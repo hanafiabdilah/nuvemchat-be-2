@@ -52,6 +52,7 @@ class ConversationInsight extends Model
         'error',
         'hub_run_id',
         'model',
+        'prompt_version',
         'cost_usd',
         'input_tokens',
         'cached_input_tokens',

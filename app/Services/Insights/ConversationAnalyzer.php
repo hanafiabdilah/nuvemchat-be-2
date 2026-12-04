@@ -10,6 +10,7 @@ use App\Enums\Insights\LostReason;
 use App\Enums\Insights\Outcome;
 use App\Enums\Insights\ValueSource;
 use App\Exceptions\Billing\CreditExhaustedException;
+use App\Exceptions\Insights\InsightReadingException;
 use App\Exceptions\UserFacingException;
 use App\Jobs\AnalyzeConversationInsight;
 use App\Models\ContactInsight;
@@ -196,6 +197,22 @@ class ConversationAnalyzer
             return ['insight' => $existing, 'reused' => true];
         }
 
+        // The same conversation, under the same rules, failed for a reason
+        // about its content less than a day ago: asking again gets the same
+        // answer at the same price (Dec 3: one chat was read 24 times). A new
+        // message or a change to the rules changes the key and lets it through.
+        if ($existing?->status === ConversationInsight::STATUS_FAILED
+            && $existing->cache_key === $cacheKey
+            && $existing->analyzed_at?->greaterThan(now()->subDay())) {
+            throw InsightReadingException::content((string) $existing->error, 'This conversation could not be read a short while ago and has not changed since.');
+        }
+
+        $fail = function (string $reason, string $message) use ($conversation, $cacheKey) {
+            self::markFailed($conversation->id, $reason, $cacheKey);
+
+            return InsightReadingException::content($reason, $message);
+        };
+
         $currency = $tenant->currency();
         $recordedCents = (int) DB::table('sales')
             ->where('tenant_id', $tenant->id)
@@ -210,31 +227,37 @@ class ConversationAnalyzer
         $options = self::reviewOptions();
         $run = $this->analyst->run($setting, $message, 'conversation_review', 120, $options);
         $answer = InsightAnswers::decode($run['text']);
+        $readable = fn (?array $answer) => $answer !== null && InsightAnswers::isReview($answer);
 
-        // A refusal is the model's decision about this conversation; asking the
-        // same model again gets the same answer at the same price.
+        // Not retried: the model's decision about this conversation, and the
+        // hub already tried the provider's fallback model before saying so.
         if ($run['stop_reason'] === 'refusal') {
-            throw new \RuntimeException('The AI model refused to review this conversation.');
+            throw $fail('refused', 'The AI model refused to review this conversation.');
         }
 
-        // One more try when the answer is not the form asked for — with room to
-        // finish when the first was cut at its token limit, otherwise as is (a
-        // model that wandered once usually does not twice). Never more: each
-        // try is paid. And only while there is time left for it inside the
-        // job's timeout.
-        if ($answer === null || ! InsightAnswers::isReview($answer)) {
+        // One more try only where it can change the outcome:
+        // - cut at the token limit: again, with room to finish;
+        // - not held to a schema (the provider would not take it) and the reply
+        //   did not parse: a model that wandered once usually does not twice.
+        // With the schema, a reply that does not parse is not retried — the
+        // schema already made the shape the provider's job. Never more than
+        // one: each try is paid. And only while the job has time for it.
+        if (! $readable($answer)) {
             $cut = $run['stop_reason'] === 'max_tokens';
+            $worthAnother = $cut || ! $run['structured'];
 
-            Log::warning('ConversationAnalyzer: the analyst did not answer in the expected format, retrying once', [
+            Log::warning('ConversationAnalyzer: the analyst did not answer in the expected format', [
                 'conversation_id' => $conversation->id,
                 'hub_run_id' => $run['hub_run_id'],
                 'stop_reason' => $run['stop_reason'],
+                'structured' => $run['structured'],
+                'retrying' => $worthAnother,
             ]);
 
-            if (microtime(true) - $startedAt > self::RETRY_WITHIN_SECONDS) {
-                throw new \RuntimeException($cut
-                    ? 'The AI answer was cut at its length limit.'
-                    : 'The reports analyst returned no structured answer.');
+            if (! $worthAnother || microtime(true) - $startedAt > self::RETRY_WITHIN_SECONDS) {
+                throw $cut
+                    ? $fail('answer_cut', 'The AI answer was cut at its length limit.')
+                    : $fail('unreadable_answer', 'The reports analyst returned no structured answer.');
             }
 
             if ($cut) {
@@ -246,14 +269,30 @@ class ConversationAnalyzer
             $run = self::addUsage($run, $first);
             $answer = InsightAnswers::decode($run['text']);
 
-            if ($answer === null || ! InsightAnswers::isReview($answer)) {
-                throw new \RuntimeException($run['stop_reason'] === 'max_tokens'
-                    ? 'The AI answer was cut at its length limit.'
-                    : 'The reports analyst returned no structured answer.');
+            if ($run['stop_reason'] === 'refusal') {
+                throw $fail('refused', 'The AI model refused to review this conversation.');
+            }
+
+            if (! $readable($answer)) {
+                throw $run['stop_reason'] === 'max_tokens'
+                    ? $fail('answer_cut', 'The AI answer was cut at its length limit.')
+                    : $fail('unreadable_answer', 'The reports analyst returned no structured answer.');
             }
         }
 
-        $insight = $this->store($conversation, $tenant, $setting, $transcript, $answer, $run, $recordedCents, $currency, $cacheKey);
+        // The run is paid: an answer that breaks the cleaning or the storing is
+        // a failed reading of this conversation, never a reason to pay again.
+        try {
+            $insight = $this->store($conversation, $tenant, $setting, $transcript, $answer, $run, $recordedCents, $currency, $cacheKey);
+        } catch (\Throwable $e) {
+            Log::error('ConversationAnalyzer: a paid answer could not be stored', [
+                'conversation_id' => $conversation->id,
+                'hub_run_id' => $run['hub_run_id'],
+                'error' => $e->getMessage(),
+            ]);
+
+            throw $fail('unreadable_answer', 'The answer could not be stored: '.$e->getMessage());
+        }
 
         return ['insight' => $insight, 'reused' => false];
     }
@@ -283,7 +322,11 @@ class ConversationAnalyzer
      * Mark a conversation whose analysis failed for good, so a report can say
      * how many were left out rather than silently counting fewer.
      */
-    public static function markFailed(int $conversationId, string $reason): ?ConversationInsight
+    /**
+     * @param  ?string  $cacheKey  set for a failure about the content, so the same conversation under
+     *                             the same rules is not paid for again (see read())
+     */
+    public static function markFailed(int $conversationId, string $reason, ?string $cacheKey = null): ?ConversationInsight
     {
         $conversation = Conversation::with('connection')->find($conversationId);
 
@@ -299,7 +342,7 @@ class ConversationAnalyzer
                 'contact_id' => $conversation->contact_id,
                 'status' => ConversationInsight::STATUS_FAILED,
                 'error' => mb_substr($reason, 0, 500),
-                'cache_key' => null,
+                'cache_key' => $cacheKey,
                 'resolved_at' => $conversation->resolved_at ?? $conversation->last_message_at ?? now(),
                 'analyzed_at' => now(),
             ],
@@ -350,7 +393,11 @@ class ConversationAnalyzer
             ."- {$people}\n"
             .ConversationMetrics::header($metrics)
             .$cut
-            ."\n\nTranscript:\n----\n{$transcript->text}\n----";
+            ."\n\nTranscript:\n----\n{$transcript->text}\n----"
+            // Also in the analyst's instructions; repeated here so the answer's
+            // language never depends on the agent update having reached the
+            // hub (on Dec 3 it had not, and the answers came back in English).
+            ."\n\nWrite every text field in ".self::languageFor($conversation->connection?->tenant?->market?->default_locale).'; quotes stay exactly as written.';
     }
 
     /**
@@ -433,6 +480,7 @@ class ConversationAnalyzer
                     'error' => null,
                     'hub_run_id' => $run['hub_run_id'],
                     'model' => $run['model'],
+                    'prompt_version' => InsightAnalyst::PROMPT_VERSION,
                     'cost_usd' => $run['cost_usd'],
                     'input_tokens' => $run['input_tokens'] ?? 0,
                     'cached_input_tokens' => $run['cached_input_tokens'] ?? 0,

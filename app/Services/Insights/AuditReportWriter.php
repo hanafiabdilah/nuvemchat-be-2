@@ -2,6 +2,7 @@
 
 namespace App\Services\Insights;
 
+use App\Exceptions\Insights\InsightReadingException;
 use App\Models\InsightAudit;
 use App\Models\InsightAuditConversation;
 use App\Support\Money;
@@ -30,12 +31,19 @@ class AuditReportWriter
         $setting = $this->analyst->assertReady($tenant);
         $currency = $audit->totals['currency'] ?? $tenant->currency();
 
-        $run = $this->analyst->run($setting, $this->message($audit, $currency), 'audit_report', 180, [
+        $run = $this->analyst->run($setting, $this->message($audit, $currency), 'audit_report', (int) config('insights.hub.report_timeout', 540), [
             'response_format' => InsightSchemas::auditReport(),
             'effort' => config('insights.hub.report_effort') ?: null,
             'max_tokens' => (int) config('insights.hub.report_max_tokens', 16000),
         ]);
         $answer = InsightAnswers::decode($run['text']) ?? [];
+
+        // A refusal or an answer cut at its limit is not a report. Not retried:
+        // the report call is the long, expensive one, and the figures and
+        // examples on the page are all code's — the run opens without prose.
+        if (in_array($run['stop_reason'], ['refusal', 'max_tokens'], true) && $answer === []) {
+            throw InsightReadingException::content($run['stop_reason'] === 'refusal' ? 'refused' : 'answer_cut', 'The report answer was '.$run['stop_reason'].'.');
+        }
 
         $known = array_flip(InsightAuditConversation::where('insight_audit_id', $audit->id)
             ->pluck('conversation_id')->map(fn ($id) => (int) $id)->all());
@@ -96,6 +104,7 @@ class AuditReportWriter
     private function message(InsightAudit $audit, string $currency): string
     {
         $tz = $audit->timezone;
+        $language = ConversationAnalyzer::languageFor($audit->tenant?->market?->default_locale);
         $from = $audit->period_from->copy()->setTimezone($tz)->format('Y-m-d H:i');
         $to = $audit->period_to->copy()->setTimezone($tz)->format('Y-m-d H:i');
 
@@ -136,6 +145,7 @@ class AuditReportWriter
          "product_operations": "outages, payment or product problems customers raised — not service mistakes",
          "top_actions": [{"action": "", "why": "the finding that justifies it", "conversation_ids": [1]}]}
         Cite conversations as "conversation 1234" in the text. Use at most five top_actions, ordered by impact.
+        Write every text field in {$language}.
         MSG;
     }
 

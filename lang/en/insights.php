@@ -9,4 +9,5 @@ return [
     'nothing_to_read' => 'No conversation in this period matches the filters.',
     'too_many' => 'This period has :count conversations; one analysis reads at most :cap. Choose a shorter period or narrow the filters.',
     'enable_needs_business' => 'Describe what your business sells before switching the reports on.',
+    'analyst_setup_failed' => 'The AI service could not prepare the analyst right now. Nothing was charged. Try again in a few minutes; if it keeps happening, contact support.',
 ];

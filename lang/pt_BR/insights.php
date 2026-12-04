@@ -9,4 +9,5 @@ return [
     'nothing_to_read' => 'Nenhuma conversa deste período corresponde aos filtros.',
     'too_many' => 'Este período tem :count conversas; uma análise lê no máximo :cap. Escolha um período menor ou restrinja os filtros.',
     'enable_needs_business' => 'Descreva o que o seu negócio vende antes de ativar os relatórios.',
+    'analyst_setup_failed' => 'O serviço de IA não conseguiu preparar o analista agora. Nada foi cobrado. Tente de novo em alguns minutos; se continuar, fale com o suporte.',
 ];

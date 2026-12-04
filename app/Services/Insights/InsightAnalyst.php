@@ -3,6 +3,8 @@
 namespace App\Services\Insights;
 
 use App\Exceptions\Billing\CreditExhaustedException;
+use App\Exceptions\Insights\InsightReadingException;
+use App\Exceptions\UpstreamServiceException;
 use App\Exceptions\UserFacingException;
 use App\Models\AiHubAgent;
 use App\Models\AiHubKnowledge;
@@ -15,10 +17,12 @@ use App\Services\AiAgentHub\AiAgentHubTenantService;
 use App\Services\AiAgentHub\AiHubAccounts;
 use App\Services\BusinessHours;
 use App\Services\Credits\CreditService;
-use App\Support\Money;
 use App\Support\Errors\UpstreamError;
 use App\Support\Errors\UpstreamProvider;
+use App\Support\Money;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -81,6 +85,9 @@ class InsightAnalyst
     private const MAX_KNOWLEDGE_ITEM_CHARS = 100000;
 
     private const MAX_KNOWLEDGE_CHARS = 400000;
+
+    /** The hub reads only the 30 newest active items; stay well inside it. */
+    private const MAX_KNOWLEDGE_ITEMS = 30;
 
     /** The code the reports page switches into its key setup on. */
     public const SETUP_REQUIRED = 'insights_setup_required';
@@ -349,14 +356,53 @@ class InsightAnalyst
 
     /**
      * The knowledge items to copy onto the analyst: every workspace agent's,
-     * titled with the agent's name, long ones split so each fits one request.
+     * packed into as few items as fit — each one headed with the agent's name
+     * and the item's title.
+     *
+     * Packed because the hub puts only the 30 newest active items in the
+     * prompt and leaves the rest out without a word (ProxyBR had 34, all made
+     * in the same second, so which 4 were dropped was arbitrary). At
+     * MAX_KNOWLEDGE_CHARS / MAX_KNOWLEDGE_ITEM_CHARS this is 4 or 5 items.
      *
      * @return list<array{title: string, content: string}>
      */
     private function knowledgeItems(InsightSetting $setting): array
     {
-        $agents = $this->workspaceAgents($setting)->keyBy('id');
         $items = [];
+        $current = '';
+
+        foreach ($this->knowledgeSections($setting) as $section) {
+            foreach (mb_str_split($section, self::MAX_KNOWLEDGE_ITEM_CHARS) as $piece) {
+                if ($current !== '' && mb_strlen($current) + mb_strlen($piece) + 2 > self::MAX_KNOWLEDGE_ITEM_CHARS) {
+                    $items[] = $current;
+                    $current = '';
+                }
+
+                $current = $current === '' ? $piece : $current."\n\n".$piece;
+            }
+        }
+
+        if ($current !== '') {
+            $items[] = $current;
+        }
+
+        $items = array_slice($items, 0, self::MAX_KNOWLEDGE_ITEMS);
+
+        return array_map(fn (string $content, int $index) => [
+            'title' => 'Workspace knowledge ('.($index + 1).'/'.count($items).')',
+            'content' => $content,
+        ], $items, array_keys($items));
+    }
+
+    /**
+     * One "## [Agent] Title" section per knowledge row, within the total cap.
+     *
+     * @return list<string>
+     */
+    private function knowledgeSections(InsightSetting $setting): array
+    {
+        $agents = $this->workspaceAgents($setting)->keyBy('id');
+        $sections = [];
         $used = 0;
 
         $rows = AiHubKnowledge::query()
@@ -375,17 +421,10 @@ class InsightAnalyst
             $content = mb_substr($content, 0, self::MAX_KNOWLEDGE_CHARS - $used);
             $used += mb_strlen($content);
             $title = '['.($agents[$row->ai_hub_agent_id]->name ?? 'Agent').'] '.($row->title ?: 'Knowledge');
-            $chunks = mb_str_split($content, self::MAX_KNOWLEDGE_ITEM_CHARS);
-
-            foreach ($chunks as $index => $chunk) {
-                $items[] = [
-                    'title' => mb_substr(count($chunks) > 1 ? $title.' ('.($index + 1).'/'.count($chunks).')' : $title, 0, 250),
-                    'content' => $chunk,
-                ];
-            }
+            $sections[] = '## '.str_replace("\n", ' ', $title)."\n".$content;
         }
 
-        return $items;
+        return $sections;
     }
 
     private function knowledgeHash(InsightSetting $setting): string
@@ -445,6 +484,17 @@ class InsightAnalyst
 
     // ───────────────────────────── Hub agent ─────────────────────────────
 
+    /**
+     * Bring the hub's analyst agent in line with the workspace before a run.
+     *
+     * A refusal (4xx) stops the analysis: the agent on the hub then still has
+     * an old prompt, and every run on it goes out without the answer's shape
+     * and without the workspace's language — on Dec 3 that cost 563 paid runs
+     * for 156 conversations, mostly unreadable. A network error or a 5xx is a
+     * passing problem: the old agent is used and the next run tries again.
+     *
+     * @throws InsightReadingException (stop) when the hub refused the update
+     */
     private function syncAgent(InsightSetting $setting): void
     {
         if ($setting->agent_hash === $this->fingerprint($setting)) {
@@ -455,13 +505,31 @@ class InsightAnalyst
             $this->pushAgent($setting);
             $setting->save();
         } catch (\Throwable $e) {
-            // The old agent still works, and a stale prompt is a smaller
-            // problem than a skipped analysis. It retries on the next run.
+            $status = $e instanceof UpstreamServiceException ? $e->httpStatus : null;
+
             Log::warning('InsightAnalyst: could not refresh the workspace analyst agent', [
                 'tenant_id' => $setting->tenant_id,
+                'status' => $status,
                 'error' => $e->getMessage(),
             ]);
+
+            if ($status !== null && $status >= 400 && $status < 500 && $status !== 429) {
+                throw InsightReadingException::stop('analyst_setup_failed', 'The AI service refused the analyst set-up.', $e);
+            }
         }
+    }
+
+    /**
+     * The analyst agent and its knowledge, in line with the workspace — done
+     * when a run starts, so a refused set-up is said on screen before anything
+     * is charged.
+     *
+     * @throws InsightReadingException (stop)
+     */
+    public function prepare(InsightSetting $setting): void
+    {
+        $this->syncAgent($setting);
+        $this->syncKnowledge($setting);
     }
 
     /**
@@ -495,9 +563,14 @@ class InsightAnalyst
             'metadata' => ['ownerType' => 'platform', 'usage' => ['insights'], 'workspace' => $setting->tenant_id],
         ];
 
+        // `externalId` is the agent's identity: set on create, never sent on an
+        // update. The hub refused the whole PATCH over it (Dec 3: every update
+        // failed, and every run went out on a stale prompt).
+        $update = Arr::except($payload, ['externalId']);
+
         if ($setting->hub_agent_id) {
             $response = Http::withHeaders($this->headers($setting))
-                ->patch("{$this->baseUrl}/agents/{$setting->hub_agent_id}", $payload);
+                ->patch("{$this->baseUrl}/agents/{$setting->hub_agent_id}", $update);
 
             if ($response->status() !== 404 || AiHubAccounts::isAccountRefusal($response)) {
                 $this->ensureSuccessful($response, 'update the reports analyst agent');
@@ -522,7 +595,7 @@ class InsightAnalyst
 
             if ($adopted !== null) {
                 $patched = Http::withHeaders($this->headers($setting))
-                    ->patch("{$this->baseUrl}/agents/{$adopted['id']}", $payload);
+                    ->patch("{$this->baseUrl}/agents/{$adopted['id']}", $update);
 
                 $this->ensureSuccessful($patched, 'update the reports analyst agent');
                 $this->recordAgent($setting, $adopted['id'], $adopted['externalId']);
@@ -620,9 +693,13 @@ class InsightAnalyst
             $payload['maxTokens'] = (int) $options['max_tokens'];
         }
 
-        $response = Http::timeout($timeout)
-            ->withHeaders($this->headers($setting))
-            ->post("{$this->baseUrl}/runs", $payload);
+        try {
+            $response = Http::timeout($timeout)
+                ->withHeaders($this->headers($setting))
+                ->post("{$this->baseUrl}/runs", $payload);
+        } catch (ConnectionException $e) {
+            throw InsightReadingException::retry('provider_busy', 'The AI service did not answer in time: '.$e->getMessage(), 30);
+        }
 
         // The hub no longer knows the agent: rebuild it and try once more.
         if ($response->status() === 404 && ! $healed && ! AiHubAccounts::isAccountRefusal($response)) {
@@ -639,12 +716,38 @@ class InsightAnalyst
         }
 
         $data = $response->json() ?? [];
+        $failed = strtoupper((string) ($data['status'] ?? '')) === 'FAILED' || ($data['error'] ?? null) !== null;
+        $errorCode = is_array($data['error'] ?? null) ? (string) ($data['error']['code'] ?? '') : '';
+
+        // "Not now" from the provider, after the hub's own retries: the caller
+        // tries again later, on the provider's clock (HTTP 429 + Retry-After,
+        // or the same inside a failed run). Overloaded and hub 5xx: 30 s.
+        if ($response->status() === 429 || $errorCode === 'provider_rate_limited') {
+            $after = (int) ($response->header('Retry-After') ?: ($data['error']['retryAfterSeconds'] ?? 30));
+
+            throw InsightReadingException::retry('rate_limited', 'The AI provider is rate limiting this key.', $after > 0 ? $after : 30);
+        }
+
+        if ($errorCode === 'provider_overloaded' || in_array($response->status(), [502, 503, 504, 529], true)) {
+            throw InsightReadingException::retry('provider_busy', 'The AI provider is overloaded.', 30);
+        }
+
+        // No credits at the provider: every other reading of the run would
+        // fail the same way, so the run stops and says why.
+        if ($errorCode === 'provider_no_credits') {
+            throw InsightReadingException::stop('provider_no_credits', 'The AI key has no credits left at the provider.');
+        }
+
+        // A refusal or an answer cut before any text fails the run but still
+        // carries its stop reason, and the provider billed it: it comes back
+        // like any answer, and the caller decides on the stop reason.
+        $answeredBadly = $failed && in_array($errorCode, ['provider_refusal', 'provider_max_tokens'], true);
 
         // A provider that does not take the schema or the effort for this model
         // refuses the request (400) or fails the run. Once, plainly, before
         // giving up: the prompt still describes the shape in words.
         $refused = $response->status() === 400
-            || ($response->successful() && strtoupper((string) ($data['status'] ?? '')) === 'FAILED');
+            || ($response->successful() && $failed && ! $answeredBadly);
 
         if ($options !== [] && $refused) {
             Log::warning('InsightAnalyst: the hub refused the per-run options, retrying without them', [
@@ -668,7 +771,7 @@ class InsightAnalyst
 
         // ⚠️ A 200 can still carry a failed run (`status: FAILED`, `output:
         // null`) — see AiAgentHubTenantService::runAgent.
-        if (strtoupper((string) ($data['status'] ?? '')) === 'FAILED' || ($data['error'] ?? null) !== null) {
+        if ($failed && ! $answeredBadly) {
             $error = $data['error'] ?? null;
             $error = is_array($error) ? ($error['message'] ?? json_encode($error)) : (string) $error;
 
@@ -699,11 +802,20 @@ class InsightAnalyst
 
         $usage = is_array($data['output']['usage'] ?? null) ? $data['output']['usage'] : [];
 
+        // end_turn | max_tokens | refusal | tool_use | other — absent on a hub
+        // older than Dec 2026.
+        $stopReason = $data['output']['stopReason'] ?? match ($errorCode) {
+            'provider_refusal' => 'refusal',
+            'provider_max_tokens' => 'max_tokens',
+            default => null,
+        };
+
         return [
-            'text' => (string) ($data['output']['message'] ?? ''),
-            // end_turn | max_tokens | refusal | tool_use | other — absent on a
-            // hub older than Dec 2026.
-            'stop_reason' => isset($data['output']['stopReason']) ? (string) $data['output']['stopReason'] : null,
+            'text' => is_string($data['output']['message'] ?? null) ? $data['output']['message'] : '',
+            'stop_reason' => is_string($stopReason) ? $stopReason : null,
+            // Whether the answer was held to the schema: without it, a reply
+            // that does not parse is worth one more try; with it, it is not.
+            'structured' => isset($options['response_format']),
             'hub_run_id' => $hubRunId,
             'model' => isset($data['model']) ? (string) $data['model'] : $setting->model,
             'cost_usd' => $costUsd,

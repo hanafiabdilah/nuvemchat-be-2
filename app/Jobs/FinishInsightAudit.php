@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Exceptions\Insights\InsightReadingException;
 use App\Models\ConversationInsight;
 use App\Models\InsightAudit;
 use App\Models\InsightAuditConversation;
@@ -27,9 +28,15 @@ class FinishInsightAudit implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public int $tries = 1;
+    /** More than one only for "not now" from the provider (see handle()). */
+    public int $tries = 3;
 
-    public int $timeout = 240;
+    /**
+     * The report call is high effort with a large output, which the hub warns
+     * can take several minutes (config insights.hub.report_timeout, 540 s).
+     * ⚠️ The insights worker's --timeout must stay above this.
+     */
+    public int $timeout = 600;
 
     public function __construct(public int $auditId) {}
 
@@ -68,6 +75,22 @@ class FinishInsightAudit implements ShouldQueue
                 $input += (int) ($written['run']['input_tokens'] ?? 0);
                 $cached += (int) ($written['run']['cached_input_tokens'] ?? 0);
                 $output += (int) ($written['run']['output_tokens'] ?? 0);
+            } catch (InsightReadingException $e) {
+                // "Not now" from the provider: the run waits in summarizing and
+                // the report is asked for again on the provider's clock.
+                if ($e->kind === InsightReadingException::RETRY && $this->attempts() < $this->tries) {
+                    $this->release($e->retryAfter ?? 60);
+
+                    return;
+                }
+
+                Log::warning('FinishInsightAudit: the report could not be written', [
+                    'audit_id' => $audit->id,
+                    'reason' => $e->reason,
+                    'error' => $e->getMessage(),
+                ]);
+
+                $error = 'report_failed';
             } catch (\Throwable $e) {
                 Log::warning('FinishInsightAudit: the report could not be written', [
                     'audit_id' => $audit->id,

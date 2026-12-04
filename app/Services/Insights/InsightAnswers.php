@@ -64,8 +64,8 @@ class InsightAnswers
      */
     public static function clean(array $answer, ConversationTranscript $transcript): array
     {
-        $type = ConversationType::tryFrom((string) ($answer['conversation_type'] ?? '')) ?? ConversationType::Other;
-        $outcome = Outcome::tryFrom((string) ($answer['outcome'] ?? '')) ?? Outcome::NotASale;
+        $type = ConversationType::tryFrom(self::str($answer['conversation_type'] ?? null)) ?? ConversationType::Other;
+        $outcome = Outcome::tryFrom(self::str($answer['outcome'] ?? null)) ?? Outcome::NotASale;
 
         // Only a conversation about buying can be won or lost.
         if (! in_array($type, [ConversationType::Sale, ConversationType::SaleAndSupport], true)) {
@@ -73,7 +73,7 @@ class InsightAnswers
         }
 
         $lostReason = $outcome === Outcome::Lost
-            ? (LostReason::tryFrom((string) ($answer['lost_reason'] ?? '')) ?? LostReason::Unknown)
+            ? (LostReason::tryFrom(self::str($answer['lost_reason'] ?? null)) ?? LostReason::Unknown)
             : LostReason::None;
 
         // "Just browsing" is not a lost sale — the brief says so, and a model
@@ -85,7 +85,7 @@ class InsightAnswers
         [$issues, $dropped] = self::issues($answer['issues'] ?? [], $transcript);
 
         $customer = is_array($answer['customer'] ?? null) ? $answer['customer'] : [];
-        $valueSource = ValueSource::tryFrom((string) ($answer['value_source'] ?? '')) ?? ValueSource::None;
+        $valueSource = ValueSource::tryFrom(self::str($answer['value_source'] ?? null)) ?? ValueSource::None;
 
         return [
             'customer_intent' => self::text($answer['customer_intent'] ?? null, 500),
@@ -100,9 +100,9 @@ class InsightAnswers
             'issues' => $issues,
             'issues_dropped' => $dropped,
             'suggested_follow_up' => $outcome === Outcome::Open ? self::text($answer['suggested_follow_up'] ?? null, 1000) : null,
-            'sentiment_at_end' => Sentiment::tryFrom((string) ($answer['sentiment_at_end'] ?? '')),
+            'sentiment_at_end' => Sentiment::tryFrom(self::str($answer['sentiment_at_end'] ?? null)),
             'summary' => self::text($answer['summary'] ?? null, 800),
-            'confidence' => Confidence::tryFrom((string) ($answer['confidence'] ?? '')) ?? Confidence::Low,
+            'confidence' => Confidence::tryFrom(self::str($answer['confidence'] ?? null)) ?? Confidence::Low,
             'attendants' => self::attendants($answer['attendants'] ?? [], $transcript),
             'customer' => [
                 'tone' => in_array($customer['tone'] ?? null, ['formal', 'informal', 'neutral'], true) ? $customer['tone'] : null,
@@ -129,8 +129,8 @@ class InsightAnswers
                 continue;
             }
 
-            $category = IssueCategory::tryFrom((string) ($row['category'] ?? ''));
-            $cause = IssueCause::tryFrom((string) ($row['caused_by'] ?? ''));
+            $category = IssueCategory::tryFrom(self::str($row['category'] ?? null));
+            $cause = IssueCause::tryFrom(self::str($row['caused_by'] ?? null));
             $quote = self::text($row['quote'] ?? null, 500);
             $ids = self::messageIds($row['message_ids'] ?? [], $transcript);
 
@@ -152,7 +152,7 @@ class InsightAnswers
             $kept[] = [
                 'category' => $category,
                 'caused_by' => $cause,
-                'severity' => Severity::tryFrom((string) ($row['severity'] ?? '')) ?? Severity::Medium,
+                'severity' => Severity::tryFrom(self::str($row['severity'] ?? null)) ?? Severity::Medium,
                 'message_ids' => $ids,
                 'quote' => $quote,
                 'what_should_have_happened' => self::text($row['what_should_have_happened'] ?? null, 600),
@@ -289,7 +289,7 @@ class InsightAnswers
                     continue;
                 }
 
-                $area = ServiceArea::tryFrom((string) ($item['area'] ?? ''))?->value;
+                $area = ServiceArea::tryFrom(self::str($item['area'] ?? null))?->value;
                 $tip = self::text($item['tip'] ?? null, 300);
 
                 if ($area === null || $tip === null) {
@@ -358,6 +358,16 @@ class InsightAnswers
         $cents = $digits === '' ? null : PaymentNodes::parseAmount($digits);
 
         return $cents !== null && $cents > 0 ? $cents : null;
+    }
+
+    /**
+     * A field the model was told is a string, as one — or '' when it sent
+     * something else (an array where a word was expected). Casting first is
+     * what used to throw "Array to string conversion" after a paid run.
+     */
+    private static function str(mixed $value): string
+    {
+        return is_string($value) || is_int($value) || is_float($value) ? (string) $value : '';
     }
 
     private static function text(mixed $value, int $max): ?string
