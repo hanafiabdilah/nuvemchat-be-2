@@ -56,7 +56,7 @@ function fakeRegister(array $offices): void
             'type' => 'Feature',
             'geometry' => ['type' => 'Polygon', 'coordinates' => [[[-52.5, -28.35], [-52.2, -28.35], [-52.2, -28.12], [-52.5, -28.12]]]],
         ]]]),
-        'api.cnpja.com/office*' => Http::response(['next' => null, 'limit' => 100, 'count' => count($offices), 'records' => $offices]),
+        'api.cnpja.com/v2/establishments*' => Http::response(cnpjPage($offices)),
     ]);
 }
 
@@ -82,19 +82,38 @@ function fakeDuckdb(array $rows): void
     });
 }
 
+/** One establishment as CNPJá v2 returns it (GET /v2/establishments). */
 function cnpjOffice(string $cnpj, array $overrides = []): array
 {
-    return array_replace_recursive([
+    $record = array_replace_recursive([
         'taxId' => $cnpj,
-        'alias' => 'Byte Informática',
-        'head' => str_ends_with(substr($cnpj, 8, 4), '0001'),
-        'status' => ['id' => 2, 'text' => 'Ativa'],
-        'company' => ['id' => (int) substr($cnpj, 0, 8), 'name' => 'XYZ COMERCIO DE INFORMATICA LTDA', 'size' => ['id' => 1, 'acronym' => 'ME', 'text' => 'Microempresa'], 'simei' => ['optant' => false]],
-        'address' => ['municipality' => PASSO_FUNDO, 'city' => 'Passo Fundo', 'state' => 'RS', 'zip' => '99010000', 'street' => 'Rua Morom', 'number' => '1500', 'district' => 'Centro'],
-        'mainActivity' => ['id' => 4751201, 'text' => 'Comércio varejista especializado de equipamentos e suprimentos de informática'],
-        'phones' => [['area' => '54', 'number' => '33112233'], ['area' => '54', 'number' => '999887766']],
-        'emails' => [['address' => 'contato@byteinfo.com.br', 'domain' => 'byteinfo.com.br']],
-    ], $overrides);
+        'tradeName' => 'Byte Informática',
+        'type' => ['code' => substr($cnpj, 8, 4) === '0001' ? 'HEAD' : 'BRANCH', 'label' => 'Matriz'],
+        'status' => ['code' => 'ACTIVE', 'label' => 'Ativa'],
+        'company' => [
+            'id' => substr($cnpj, 0, 8),
+            'legalName' => 'XYZ COMERCIO DE INFORMATICA LTDA',
+            'size' => ['code' => 'MICRO', 'label' => 'Microempresa'],
+            'taxRegime' => ['type' => ['code' => 'SIMPLES_NACIONAL', 'label' => 'Simples Nacional']],
+        ],
+        'address' => ['municipality' => (string) PASSO_FUNDO, 'city' => 'Passo Fundo', 'state' => 'RS', 'postalCode' => '99010000', 'street' => 'Rua Morom', 'number' => '1500', 'district' => 'Centro'],
+        'primaryActivity' => ['code' => '4751201', 'label' => 'Comércio varejista especializado de equipamentos e suprimentos de informática'],
+    ], array_diff_key($overrides, ['phones' => 1, 'emails' => 1]));
+
+    // Lists are replaced whole: a recursive merge would keep the defaults' tail.
+    $record['phones'] = $overrides['phones'] ?? [
+        ['number' => '+555433112233', 'type' => ['code' => 'LANDLINE']],
+        ['number' => '+5554999887766', 'type' => ['code' => 'MOBILE']],
+    ];
+    $record['emails'] = $overrides['emails'] ?? [['address' => 'contato@byteinfo.com.br', 'type' => ['code' => 'CORPORATE']]];
+
+    return $record;
+}
+
+/** A v2 search page. */
+function cnpjPage(array $records, ?string $next = null, ?int $total = null): array
+{
+    return ['total' => $total ?? count($records), 'limit' => 100, 'nextCursor' => $next, 'records' => $records];
 }
 
 test('phones from every source end up in one spelling', function () {
@@ -207,20 +226,18 @@ test('a search runs both sources, merges, reads websites and finishes', function
             'type' => 'Feature',
             'geometry' => ['type' => 'Polygon', 'coordinates' => [[[-52.5, -28.35], [-52.2, -28.35], [-52.2, -28.12], [-52.5, -28.12]]]],
         ]]]),
-        'api.cnpja.com/office*' => Http::response([
-            'next' => null,
-            'limit' => 100,
-            'count' => 2,
-            'records' => [
-                cnpjOffice('11222333000181'),
-                cnpjOffice('55666777000108', [
-                    'alias' => '',
-                    'company' => ['id' => 55666777, 'name' => 'ANTONIO SILVA 12345678900', 'simei' => ['optant' => true]],
-                    'phones' => [['area' => '54', 'number' => '991000000']],
-                    'emails' => [['address' => 'antonio@gmail.com', 'domain' => 'gmail.com']],
-                ]),
-            ],
-        ]),
+        'api.cnpja.com/v2/establishments*' => Http::response(cnpjPage([
+            cnpjOffice('11222333000181'),
+            cnpjOffice('55666777000108', [
+                'tradeName' => null,
+                'company' => ['id' => '55666777', 'legalName' => 'ANTONIO SILVA 12345678900', 'taxRegime' => ['type' => ['code' => 'SIMPLES_NACIONAL_SIMEI']]],
+                'phones' => [['number' => '+5554991000000', 'type' => ['code' => 'MOBILE']]],
+                'emails' => [
+                    ['address' => 'antonio@gmail.com', 'type' => ['code' => 'CONSUMER']],
+                    ['address' => 'fiscal@contabilidadexyz.com.br', 'type' => ['code' => 'ACCOUNTING']],
+                ],
+            ]),
+        ])),
         'byteinfo.com.br/robots.txt' => Http::response("User-agent: *\nDisallow: /admin"),
         'byteinfo.com.br/contato' => Http::response('<html><body><a href="https://wa.me/5554999000111">Zap</a></body></html>', 200, ['Content-Type' => 'text/html']),
         'byteinfo.com.br*' => Http::response('<html><body><a href="/contato">Fale conosco</a><a href="https://instagram.com/byteinfo">ig</a></body></html>', 200, ['Content-Type' => 'text/html']),
@@ -244,11 +261,11 @@ test('a search runs both sources, merges, reads websites and finishes', function
         ->and($search->stats['prospects'])->toBe(3)
         ->and($search->stats['whatsapp_confirmed'])->toBe(2);
 
-    Http::assertSent(fn ($request) => str_contains($request->url(), 'api.cnpja.com/office')
+    Http::assertSent(fn ($request) => str_contains($request->url(), 'api.cnpja.com/v2/establishments')
         && $request->header('Authorization')[0] === 'cnpja-key'
-        && $request['mainActivity.id.in'] === '4751201'
+        && $request['primaryActivity.code.in'] === '4751201'
         && $request['address.municipality.in'] === (string) PASSO_FUNDO
-        && $request['status.id.in'] === '2');
+        && $request['status.code.in'] === 'ACTIVE');
 
     $byte = Prospect::where('cnpj_root', '11222333')->first();
     expect($byte->sources)->toEqualCanonicalizing(['cnpj', 'overture'])
@@ -266,7 +283,9 @@ test('a search runs both sources, merges, reads websites and finishes', function
     $mei = Prospect::where('cnpj_root', '55666777')->first();
     expect($mei->is_mei)->toBeTrue()
         ->and($mei->name)->toBe('ANTONIO SILVA 12345678900')
-        ->and($mei->websites)->toBe([]);
+        ->and($mei->websites)->toBe([])
+        // The accounting firm's e-mail is neither a contact nor a website.
+        ->and(array_column($mei->emails, 'address'))->toBe(['antonio@gmail.com']);
 
     $list = $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}/prospects?whatsapp[]=confirmed")->assertOk();
     expect($list->json('data'))->toHaveCount(2);
@@ -402,7 +421,7 @@ test('a search charges its cap up front and gives back what it did not deliver',
 
     fakeRegister([
         cnpjOffice('11222333000181'),
-        cnpjOffice('55666777000108', ['alias' => 'Cliente Antigo', 'phones' => [['area' => '54', 'number' => '991000000']], 'emails' => []]),
+        cnpjOffice('55666777000108', ['tradeName' => 'Cliente Antigo', 'phones' => [['number' => '+5554991000000', 'type' => ['code' => 'MOBILE']]], 'emails' => []]),
     ]);
     fakeDuckdb([]);
 
@@ -490,4 +509,40 @@ test('map categories are found by their Portuguese name', function () {
         ->and($ids('loja de informatica'))->toContain('computer_store')
         ->and($ids('clínica odontológica'))->toContain('dental_clinic')
         ->and($ids('computer store'))->toContain('computer_store');
+});
+
+test('CNPJá is read page by page with its cursor, and no further than the businesses asked for', function () {
+    config(['prospecting.enabled' => true]);
+    $user = prospectingUser();
+    Setting::set(ProspectingConfig::KEY_CNPJA_API_KEY, 'cnpja-key');
+    fakeIbgeMesh();
+    fakeDuckdb([]);
+
+    $first = array_map(fn (int $i) => cnpjOffice(sprintf('%08d0001%02d', 10000000 + $i, $i), ['tradeName' => "Loja {$i}"]), range(1, 10));
+    $second = array_map(fn (int $i) => cnpjOffice(sprintf('%08d0001%02d', 10000000 + $i, $i), ['tradeName' => "Loja {$i}"]), range(11, 20));
+
+    Http::fake([
+        'servicodados.ibge.gov.br/*' => Http::response(['type' => 'FeatureCollection', 'features' => [['type' => 'Feature', 'geometry' => ['type' => 'Polygon', 'coordinates' => [[[-52.5, -28.35], [-52.2, -28.12]]]]]]]),
+        'api.cnpja.com/v2/establishments?cursor=page-2' => Http::response(cnpjPage($second, 'page-3', 500)),
+        'api.cnpja.com/v2/establishments*' => Http::response(cnpjPage($first, 'page-2', 500)),
+    ]);
+
+    $response = $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'informática', 'municipality_id' => PASSO_FUNDO, 'cnaes' => ['4751201'], 'max_results' => 15,
+        'include_secondary' => true, 'exclude_mei' => true, 'head_only' => true,
+    ])->assertCreated();
+
+    $search = ProspectSearch::find($response->json('data.id'));
+    $sent = Http::recorded()->map(fn ($pair) => $pair[0])->filter(fn ($r) => str_contains($r->url(), 'cnpja'))->values();
+
+    // Two pages: the first asks for 15 with the filters, the second only the cursor;
+    // with 15 businesses in hand the third page (page-3) is never paid for.
+    expect($sent)->toHaveCount(2)
+        ->and($sent[0]['limit'])->toBe(15)
+        ->and($sent[0]['economicActivities.code.some'])->toBe('4751201')
+        ->and($sent[0]['type.code.in'])->toBe('HEAD')
+        ->and($sent[0]['company.taxRegime.type.code.in'])->not->toContain('SIMEI')
+        ->and($sent[1]->data())->toBe(['cursor' => 'page-2'])
+        ->and($search->prospects()->count())->toBe(15)
+        ->and($search->stats['cnpj_total'])->toBe(500);
 });

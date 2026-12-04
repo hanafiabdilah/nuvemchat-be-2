@@ -12,184 +12,231 @@ use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
- * The Receita Federal register, searched through CNPJá's `GET /office`:
- * active establishments with the chosen CNAEs in the chosen municipality.
+ * The Receita Federal register, searched through CNPJá's API v2
+ * (`GET /v2/establishments`): active establishments with the chosen CNAEs in
+ * the chosen municipality.
  *
  * ⚠️ Receita publishes the register only as a monthly bulk download — there
  * is no official search by activity and city — so this goes through CNPJá,
- * which indexes it. Parameter names are those of CNPJá's own SDK
- * (devaction-labs/cnpja-php); its public docs refuse automated reads. Billing:
- * one credit per ten records returned; pages are read only until the search's
- * own cap is reached.
+ * which indexes it (decided Dec 2026: no local import, the API for good).
+ * Contract from the official docs: cnpja.com/en-us/docs/api/cnpj-search.md
+ * (the HTML pages refuse automated reads; the `.md` copies do not).
  *
- * ⚠️ Two filters on different fields are ANDed, so "primary OR secondary
- * activity" is two queries whose results are united here, not one.
+ * Billing (Metering Rules 2026-12-01): one *cached query* per record
+ * returned, at least one per page, including pages read with `cursor`. So
+ * the page size follows the search's own cap and paging stops as soon as
+ * enough businesses arrived — every record read past that is paid for and
+ * thrown away.
  */
 class CnpjaSource
 {
-    /** Receita's "Ativa" status in CNPJá's ids. */
-    private const STATUS_ACTIVE = 2;
+    /** Tax regimes that are not MEI (SIMEI), for "leave out MEI". */
+    private const NOT_MEI = [
+        'ACTUAL_PROFIT', 'PRESUMED_PROFIT', 'ARBITRATED_PROFIT',
+        'SIMPLES_NACIONAL', 'SIMPLES_NACIONAL_HYBRID', 'NOT_APPLICABLE',
+    ];
+
+    private const SIZES = ['MICRO' => 'ME', 'SMALL' => 'EPP', 'OTHER' => 'Demais'];
 
     /**
-     * @return array{places: list<FoundPlace>, warnings: list<string>, records: int}
+     * @return array{places: list<FoundPlace>, warnings: list<string>, records: int, total: int|null}
      */
     public function search(ProspectSearch $search): array
     {
         $key = ProspectingConfig::cnpjaApiKey();
 
         if ($key === null) {
-            return ['places' => [], 'warnings' => ['cnpj_not_configured'], 'records' => 0];
+            return ['places' => [], 'warnings' => ['cnpj_not_configured'], 'records' => 0, 'total' => null];
         }
 
         $cnaes = array_values(array_filter((array) $search->cnaes, fn ($id) => is_string($id) && ProspectingCatalog::isCnae($id)));
 
         if ($cnaes === []) {
-            return ['places' => [], 'warnings' => ['cnpj_no_activities'], 'records' => 0];
+            return ['places' => [], 'warnings' => ['cnpj_no_activities'], 'records' => 0, 'total' => null];
         }
 
-        $base = [
+        $query = [
             'address.municipality.in' => (string) $search->municipality_id,
-            'status.id.in' => (string) self::STATUS_ACTIVE,
+            'status.code.in' => 'ACTIVE',
         ];
 
+        // Primary or secondary activity is one filter in v2.
+        if ($search->include_secondary) {
+            $query['economicActivities.code.some'] = implode(',', $cnaes);
+        } else {
+            $query['primaryActivity.code.in'] = implode(',', $cnaes);
+        }
+
         if ($search->filter('head_only')) {
-            $base['head.eq'] = 'true';
+            $query['type.code.in'] = 'HEAD';
         }
 
         if ($search->filter('exclude_mei')) {
-            $base['company.simei.optant.eq'] = 'false';
+            $query['company.taxRegime.type.code.in'] = implode(',', self::NOT_MEI);
         }
 
         if ($search->filter('with_phone')) {
-            $base['phones.ex'] = 'true';
-        }
-
-        $queries = [[...$base, 'mainActivity.id.in' => implode(',', $cnaes)]];
-
-        if ($search->include_secondary) {
-            $queries[] = [...$base, 'sideActivities.id.in' => implode(',', $cnaes)];
+            $query['phones.gte'] = '1';
         }
 
         $places = [];
         $roots = [];
         $records = 0;
+        $total = null;
         $warnings = [];
-        $deadline = microtime(true) + (int) config('prospecting.cnpja.time_budget', 110);
 
-        foreach ($queries as $query) {
-            try {
-                foreach ($this->pages($key, $query, $search->max_results, $deadline) as $office) {
-                    $records++;
-                    $place = $this->place($office);
+        try {
+            foreach ($this->pages($key, $query, $search->max_results, $roots, $total) as $record) {
+                $records++;
+                $place = $this->place($record);
 
-                    if ($place === null || isset($places[$place->sourceId])) {
-                        continue;
-                    }
-
-                    // The cap counts businesses, not establishments: a chain's
-                    // branches arrive together and must not crowd others out
-                    // by one each.
-                    if (! isset($roots[$place->cnpjRoot()]) && count($roots) >= $search->max_results) {
-                        continue;
-                    }
-
-                    $roots[$place->cnpjRoot()] = true;
-                    $places[$place->sourceId] = $place;
+                // The API may repeat a record across pages ("results are not
+                // frozen"): drop duplicates by CNPJ.
+                if ($place === null || isset($places[$place->sourceId])) {
+                    continue;
                 }
-            } catch (SourceException $e) {
-                $warnings[] = $e->reason;
-                break;
+
+                // The cap counts businesses, not establishments: a chain's
+                // branches arrive together and must not crowd others out by
+                // one each.
+                if (! isset($roots[$place->cnpjRoot()]) && count($roots) >= $search->max_results) {
+                    continue;
+                }
+
+                $roots[$place->cnpjRoot()] = true;
+                $places[$place->sourceId] = $place;
             }
+        } catch (SourceException $e) {
+            $warnings[] = $e->reason;
         }
 
-        return ['places' => array_values($places), 'warnings' => $warnings, 'records' => $records];
+        return ['places' => array_values($places), 'warnings' => $warnings, 'records' => $records, 'total' => $total];
     }
 
     /**
      * @param  array<string, string>  $query
+     * @param  array<string, true>  $roots  filled by the caller as records arrive
      * @return \Generator<int, array<string, mixed>>
      */
-    private function pages(string $key, array $query, int $wanted, float $deadline): \Generator
+    private function pages(string $key, array $query, int $wanted, array &$roots, ?int &$total): \Generator
     {
         $config = config('prospecting.cnpja');
-        $size = (int) $config['page_size'];
+        $size = max(1, min(1000, $wanted));
         $params = [...$query, 'limit' => $size];
         $pages = (int) ceil($wanted / $size) + (int) $config['extra_pages'];
+        $deadline = microtime(true) + (int) config('prospecting.cnpja.time_budget', 110);
 
         for ($page = 0; $page < $pages; $page++) {
             if ($page > 0 && microtime(true) >= $deadline) {
                 throw new SourceException('cnpj_partial');
             }
 
+            $response = $this->get($key, $params);
+
+            if ($page === 0 && is_numeric($response['total'] ?? null)) {
+                $total = (int) $response['total'];
+            }
+
+            foreach ((array) ($response['records'] ?? []) as $record) {
+                if (is_array($record)) {
+                    yield $record;
+                }
+            }
+
+            // Enough businesses: every further record is paid for and dropped.
+            if (count($roots) >= $wanted) {
+                return;
+            }
+
+            $next = $response['nextCursor'] ?? null;
+
+            if (! is_string($next) || $next === '') {
+                return;
+            }
+
+            // The cursor carries the whole query; nothing else may go with it.
+            $params = ['cursor' => $next];
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function get(string $key, array $params): array
+    {
+        $config = config('prospecting.cnpja');
+
+        // One retry on the per-second rate limit: the docs ask for about a
+        // second's wait, and a search should not fail over a burst.
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
             try {
                 $response = Http::baseUrl(rtrim((string) $config['base_url'], '/'))
                     ->withHeaders(['Authorization' => $key])
                     ->acceptJson()
                     ->timeout((int) $config['timeout'])
-                    ->get('/office', $params);
+                    ->get('/v2/establishments', $params);
             } catch (Throwable $e) {
                 Log::warning('Prospecting: CNPJá unreachable', ['error' => $e->getMessage()]);
 
                 throw new SourceException('cnpj_unavailable');
             }
 
-            if (! $response->successful()) {
-                Log::warning('Prospecting: CNPJá refused the search', [
-                    'status' => $response->status(),
-                    'body' => mb_substr($response->body(), 0, 500),
-                ]);
-
-                throw new SourceException(match ($response->status()) {
-                    401, 403 => 'cnpj_unauthorized',
-                    402 => 'cnpj_no_credit',
-                    429 => 'cnpj_rate_limited',
-                    400 => 'cnpj_rejected',
-                    default => 'cnpj_unavailable',
-                });
+            if ($response->successful()) {
+                return (array) $response->json();
             }
 
-            foreach ((array) $response->json('records', []) as $office) {
-                if (is_array($office)) {
-                    yield $office;
-                }
+            $code = (string) $response->json('code', '');
+
+            if ($response->status() === 429 && $attempt === 1) {
+                usleep(1_200_000);
+
+                continue;
             }
 
-            $next = $response->json('next');
+            Log::warning('Prospecting: CNPJá refused the search', [
+                'status' => $response->status(),
+                'code' => $code,
+                'body' => mb_substr($response->body(), 0, 500),
+            ]);
 
-            if (! is_string($next) || $next === '') {
-                return;
-            }
-
-            // The token stands for the whole query; nothing else may be sent with it.
-            $params = ['token' => $next];
+            throw new SourceException(match (true) {
+                $response->status() === 401 => 'cnpj_unauthorized',
+                $response->status() === 402 => 'cnpj_no_credit',
+                $response->status() === 429 => 'cnpj_rate_limited',
+                $code === 'PAGE_CURSOR_INVALID' => 'cnpj_partial',
+                $response->status() === 400, $response->status() === 422 => 'cnpj_rejected',
+                default => 'cnpj_unavailable',
+            });
         }
+
+        throw new SourceException('cnpj_rate_limited');
     }
 
-    /** @param  array<string, mixed>  $office */
-    private function place(array $office): ?FoundPlace
+    /** @param  array<string, mixed>  $record */
+    private function place(array $record): ?FoundPlace
     {
-        $cnpj = preg_replace('/\D/', '', (string) ($office['taxId'] ?? ''));
+        $cnpj = preg_replace('/\D/', '', (string) ($record['taxId'] ?? ''));
 
         if (strlen((string) $cnpj) !== 14) {
             return null;
         }
 
-        $company = (array) ($office['company'] ?? []);
-        $address = (array) ($office['address'] ?? []);
-        $legal = trim((string) ($company['name'] ?? ''));
-        $alias = trim((string) ($office['alias'] ?? ''));
+        $company = (array) ($record['company'] ?? []);
+        $address = (array) ($record['address'] ?? []);
+        $legal = trim((string) ($company['legalName'] ?? ''));
+        $trade = trim((string) ($record['tradeName'] ?? ''));
 
         $phones = [];
-        foreach ((array) ($office['phones'] ?? []) as $phone) {
-            if ($number = ProspectPhone::fromParts($phone['area'] ?? null, $phone['number'] ?? null)) {
+        foreach ((array) ($record['phones'] ?? []) as $phone) {
+            if ($number = ProspectPhone::normalize((string) ($phone['number'] ?? ''))) {
                 $phones[] = $number;
             }
         }
 
+        // An accounting firm's address is not the business's: it says
+        // nothing about its website and would be a wrong contact.
         $emails = [];
-        foreach ((array) ($office['emails'] ?? []) as $email) {
+        foreach ((array) ($record['emails'] ?? []) as $email) {
             $value = strtolower(trim((string) ($email['address'] ?? '')));
-            if (filter_var($value, FILTER_VALIDATE_EMAIL)) {
+            if (($email['type']['code'] ?? null) !== 'ACCOUNTING' && filter_var($value, FILTER_VALIDATE_EMAIL)) {
                 $emails[] = $value;
             }
         }
@@ -200,24 +247,23 @@ class CnpjaSource
             $address['district'] ?? null,
         ])));
 
-        $size = $company['size']['acronym'] ?? $company['size']['text'] ?? null;
+        $sizeCode = $company['size']['code'] ?? null;
+        $regime = $company['taxRegime']['type']['code'] ?? null;
 
         return new FoundPlace(
             source: 'cnpj',
             sourceId: $cnpj,
-            name: $alias !== '' ? $alias : ($legal !== '' ? $legal : $cnpj),
+            name: $trade !== '' ? $trade : ($legal !== '' ? $legal : $cnpj),
             legalName: $legal !== '' ? $legal : null,
             cnpj: $cnpj,
-            head: isset($office['head']) ? (bool) $office['head'] : null,
-            category: isset($office['mainActivity']['text']) ? (string) $office['mainActivity']['text'] : null,
-            size: is_string($size) ? $size : null,
-            mei: isset($company['simei']['optant']) ? (bool) $company['simei']['optant'] : null,
+            head: isset($record['type']['code']) ? $record['type']['code'] === 'HEAD' : null,
+            category: isset($record['primaryActivity']['label']) ? (string) $record['primaryActivity']['label'] : null,
+            size: is_string($sizeCode) ? (self::SIZES[$sizeCode] ?? $sizeCode) : null,
+            mei: is_string($regime) ? $regime === 'SIMPLES_NACIONAL_SIMEI' : null,
             address: $street !== '' ? $street : null,
             city: isset($address['city']) ? (string) $address['city'] : null,
             uf: isset($address['state']) ? (string) $address['state'] : null,
-            postcode: isset($address['zip']) ? (string) $address['zip'] : null,
-            lat: isset($address['latitude']) ? (float) $address['latitude'] : null,
-            lng: isset($address['longitude']) ? (float) $address['longitude'] : null,
+            postcode: isset($address['postalCode']) ? (string) $address['postalCode'] : null,
             phones: array_values(array_unique($phones)),
             emails: array_values(array_unique($emails)),
         );

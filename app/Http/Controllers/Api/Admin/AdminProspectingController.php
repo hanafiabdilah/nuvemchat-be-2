@@ -8,10 +8,12 @@ use Illuminate\Support\Facades\Http;
 use Throwable;
 
 /**
- * Back Office → Integrations → Prospecting: proving the CNPJá key works and
- * showing what is left to spend. Reads `GET /credit`, which costs nothing.
+ * Back Office → Integrations → Prospecting: proving the CNPJá key works.
  *
- * Operators see CNPJá's own words on failure — they are the ones who fix it.
+ * Calls `GET /v2/lists`, a list operation, which CNPJá's Metering Rules make
+ * free. API v2 has no endpoint for the remaining quota — usage is only shown
+ * in CNPJá's own dashboard (Settings › Usage) — so this proves the key, not
+ * the balance. Operators see CNPJá's own words on failure: they fix it.
  */
 class AdminProspectingController extends Controller
 {
@@ -28,7 +30,7 @@ class AdminProspectingController extends Controller
                 ->withHeaders(['Authorization' => $key])
                 ->acceptJson()
                 ->timeout(15)
-                ->get('/credit');
+                ->get('/v2/lists', ['limit' => 1]);
         } catch (Throwable $e) {
             return response()->json(['ok' => false, 'message' => 'CNPJá unreachable: '.$e->getMessage()], 502);
         }
@@ -43,10 +45,6 @@ class AdminProspectingController extends Controller
 
         return response()->json([
             'ok' => true,
-            'credits' => [
-                'perpetual' => (int) $response->json('perpetual', 0),
-                'transient' => (int) $response->json('transient', 0),
-            ],
             'duckdb_path' => config('prospecting.overture.duckdb_path'),
             'overture_release' => config('prospecting.overture.release'),
             'enabled' => ProspectingConfig::enabled(),

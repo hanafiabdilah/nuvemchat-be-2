@@ -111,6 +111,7 @@ class ProspectingService
         }
 
         $search->addStats([
+            'cnpj_total' => $cnpj['total'] ?? null,
             'cnpj_records' => $cnpj['records'],
             'cnpj_places' => count($cnpj['places']),
             'overture_places' => count($overture['places']),
