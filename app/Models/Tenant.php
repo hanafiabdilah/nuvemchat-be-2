@@ -326,6 +326,12 @@ class Tenant extends Model
         return $this->hasMany(Connection::class);
     }
 
+    /** The workspace's service-hours library (Settings → Service hours). */
+    public function serviceHourSchedules()
+    {
+        return $this->hasMany(ServiceHourSchedule::class);
+    }
+
     public function contacts()
     {
         return $this->hasMany(Contact::class);

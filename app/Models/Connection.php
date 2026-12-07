@@ -42,6 +42,7 @@ class Connection extends Model
         'return_to_last_agent_require_online',
         'ignored_button_prefixes',
         'service_hours',
+        'service_hour_schedule_id',
         'human_availability',
         'ai_suggest_agent_id',
         'contact_visibility',
@@ -177,6 +178,12 @@ class Connection extends Model
     /**
      * Get the flow associated with this connection.
      */
+    /** The library schedule this connection's service hours follow, if any. */
+    public function serviceHourSchedule()
+    {
+        return $this->belongsTo(ServiceHourSchedule::class);
+    }
+
     public function flow()
     {
         return $this->belongsTo(Flow::class);

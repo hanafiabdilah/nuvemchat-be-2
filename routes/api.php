@@ -68,6 +68,7 @@ use App\Http\Controllers\Api\Incident\IncidentTemplateController;
 use App\Http\Controllers\Api\Reservations\ReservableServiceController;
 use App\Http\Controllers\Api\Reservations\ReservationController;
 use App\Http\Controllers\Api\ConnectionController;
+use App\Http\Controllers\Api\ServiceHourScheduleController;
 use App\Http\Controllers\Api\ContactController;
 use App\Http\Controllers\Api\CallController;
 use App\Http\Controllers\Api\ConnectionCallingController;
@@ -1089,6 +1090,13 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
     // Service hours (business hours that gate AI → human handoff), per connection
     Route::get('/connections/{id}/service-hours', [ConnectionController::class, 'serviceHours'])->middleware('permission:service-hours.view');
     Route::put('/connections/{id}/service-hours', [ConnectionController::class, 'updateServiceHours'])->middleware('permission:service-hours.update');
+
+    // Settings → Service hours: the workspace's library of schedules that
+    // connections pick instead of typing the same week on each one.
+    Route::get('/service-hour-schedules', [ServiceHourScheduleController::class, 'index'])->middleware('permission:service-hours.view');
+    Route::post('/service-hour-schedules', [ServiceHourScheduleController::class, 'store'])->middleware('permission:service-hours.update');
+    Route::put('/service-hour-schedules/{id}', [ServiceHourScheduleController::class, 'update'])->middleware('permission:service-hours.update');
+    Route::delete('/service-hour-schedules/{id}', [ServiceHourScheduleController::class, 'destroy'])->middleware('permission:service-hours.update');
 
     // Agent routes - protected by permissions
     Route::get('/agents', [AgentController::class, 'index'])->middleware('permission:agents.view');

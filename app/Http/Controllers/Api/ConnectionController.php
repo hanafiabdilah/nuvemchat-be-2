@@ -21,6 +21,7 @@ use App\Models\Connection;
 use App\Models\Conversation;
 use App\Services\Billing\SubscriptionGate;
 use App\Services\BusinessHours;
+use App\Services\ServiceHours\ServiceHourSchedules;
 use App\Services\HumanAvailabilityGate;
 use App\Services\Connection\Channels\EmailChannel;
 use App\Services\Connection\ConnectionActivity;
@@ -36,6 +37,7 @@ use App\Services\Webhook\ExternalAutomationReply;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -187,6 +189,8 @@ class ConnectionController extends Controller
             'return_to_last_agent_require_online' => $connection->requiresOnlineAgentToReturn(),
             'ignored_button_prefixes' => $connection->ignoredButtonPrefixes() ?: null,
             'service_hours' => $connection->service_hours,
+            // The copy follows the same library schedule as the original.
+            'service_hour_schedule_id' => $connection->service_hour_schedule_id,
             'human_availability' => $connection->humanAvailability()->value,
             'ai_suggest_agent_id' => $connection->ai_suggest_agent_id,
             'contact_visibility' => ($connection->contact_visibility ?? ContactVisibility::Team)->value,
@@ -1067,6 +1071,10 @@ class ConnectionController extends Controller
      * the form puts the choice next to the schedule it can replace, and the
      * count is what tells somebody choosing "an agent is online" whether that
      * is true at this moment.
+     *
+     * `schedule` names the library schedule these hours follow (Settings →
+     * Service hours), with the other connections that follow it too — the form
+     * says so before anyone edits hours that are shared.
      */
     public function serviceHours(int $id)
     {
@@ -1078,54 +1086,113 @@ class ConnectionController extends Controller
         // in the hours the business keeps rather than in UTC.
         $config = $connection->service_hours ?: BusinessHours::defaultConfig($tenant);
 
+        $schedule = $connection->serviceHourSchedule;
+
         return response()->json([
             'data' => array_merge($config, [
                 'is_open_now' => BusinessHours::isOpen($connection),
                 'human_availability' => $connection->humanAvailability()->value,
                 'online_agents_now' => HumanAvailabilityGate::onlineAgents($connection)->count(),
+                'schedule_id' => $schedule?->id,
+                'schedule' => $schedule ? [
+                    'id' => $schedule->id,
+                    'name' => $schedule->name,
+                    'other_connections' => $schedule->connections()
+                        ->whereKeyNot($connection->id)
+                        ->orderBy('name')
+                        ->get(['id', 'name', 'channel'])
+                        ->map(fn (Connection $other) => [
+                            'id' => $other->id,
+                            'name' => $other->name,
+                            'channel' => $other->channel?->value,
+                        ])
+                        ->values(),
+                ] : null,
             ]),
         ], 200);
     }
 
     /**
      * Update the connection's service hours.
+     *
+     * The hours live in the workspace library (Settings → Service hours) and
+     * the connection follows one schedule. `schedule_id` says which:
+     *
+     * - an id → follow that schedule; the week sent with it, if any, edits the
+     *   schedule — and therefore every connection that follows it;
+     * - `null` → hours of its own: a new schedule is created from the week
+     *   sent (named `schedule_name`, or after the connection) as soon as the
+     *   hours are switched on, so hours typed here land in Settings too;
+     * - absent (older clients) → whatever the connection already follows.
+     *
+     * Switched off with no schedule, the week is kept as an unlinked copy:
+     * nobody chose to keep those hours yet, and the library should not fill up
+     * with the default week the form offers.
      */
-    public function updateServiceHours(int $id, Request $request)
+    public function updateServiceHours(int $id, Request $request, ServiceHourSchedules $schedules)
     {
-        $connection = request()->user()->tenant->connections()->findOrFail($id);
+        $tenant = request()->user()->tenant;
+        $connection = $tenant->connections()->findOrFail($id);
         $this->assertSupportsServiceHours($connection);
 
         $validated = $request->validate([
             'enabled' => ['required', 'boolean'],
-            'timezone' => ['required', 'string', Rule::in(timezone_identifiers_list())],
-            'away_message' => ['nullable', 'string', 'max:1000'],
-            'days' => ['required', 'array'],
-            'days.*' => ['array'],
-            'days.*.*.open' => ['required', 'date_format:H:i'],
-            'days.*.*.close' => ['required', 'date_format:H:i'],
+            'schedule_id' => [
+                'sometimes', 'nullable', 'integer',
+                Rule::exists('service_hour_schedules', 'id')->where('tenant_id', $tenant->id),
+            ],
+            'schedule_name' => ['sometimes', 'nullable', 'string', 'max:100'],
             // `sometimes`: a client that predates the choice must not reset it
             // by not knowing it exists.
             'human_availability' => ['sometimes', Rule::enum(HumanAvailability::class)],
-        ]);
+        ] + ServiceHourSchedules::fieldRules('required_without:schedule_id'));
 
-        // Keep only the recognised day keys, in canonical order.
-        $days = [];
-        foreach (BusinessHours::DAYS as $day) {
-            $days[$day] = array_values($validated['days'][$day] ?? []);
-        }
+        $enabled = (bool) $validated['enabled'];
+        $sentWeek = array_key_exists('days', $validated);
+        $fields = [
+            'timezone' => $validated['timezone'] ?? null,
+            'days' => $validated['days'] ?? [],
+            'away_message' => $validated['away_message'] ?? null,
+        ];
 
-        $connection->update([
-            'service_hours' => [
-                'enabled' => (bool) $validated['enabled'],
-                'timezone' => $validated['timezone'],
-                'days' => $days,
-                'away_message' => $validated['away_message'] ?? '',
-            ],
-        ] + (isset($validated['human_availability'])
-            ? ['human_availability' => $validated['human_availability']]
-            : []));
+        DB::transaction(function () use ($validated, $connection, $tenant, $schedules, $enabled, $sentWeek, $fields) {
+            $target = array_key_exists('schedule_id', $validated)
+                ? ($validated['schedule_id'] ? $tenant->serviceHourSchedules()->find($validated['schedule_id']) : null)
+                : $connection->serviceHourSchedule;
 
-        broadcast(new ConnectionUpdated($connection));
+            if ($target) {
+                if ($sentWeek) {
+                    $schedules->update($target, $fields);
+                }
+                $schedules->link($connection->refresh(), $target, $enabled);
+            } elseif ($sentWeek && $enabled) {
+                $schedule = $schedules->create(
+                    $tenant,
+                    $validated['schedule_name'] ?? $connection->name,
+                    $fields,
+                );
+                $schedules->link($connection, $schedule, true);
+            } else {
+                $config = $sentWeek
+                    ? [
+                        'timezone' => $fields['timezone'],
+                        'days' => ServiceHourSchedules::normalizeDays($fields['days']),
+                        'away_message' => $fields['away_message'] ?? '',
+                    ]
+                    : ($connection->service_hours ?: BusinessHours::defaultConfig($tenant));
+
+                $connection->forceFill([
+                    'service_hour_schedule_id' => null,
+                    'service_hours' => array_merge($config, ['enabled' => $enabled]),
+                ])->save();
+            }
+
+            if (isset($validated['human_availability'])) {
+                $connection->refresh()->update(['human_availability' => $validated['human_availability']]);
+            }
+        });
+
+        broadcast(new ConnectionUpdated($connection->refresh()));
 
         return $this->serviceHours($id);
     }
