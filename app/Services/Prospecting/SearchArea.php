@@ -73,6 +73,23 @@ class SearchArea
         return $box;
     }
 
+    /**
+     * The search's area for the map, from what is already known — the circle,
+     * or the municipality's box as cached when the search ran. Never fetched
+     * here: the page polls this every few seconds, and an IBGE that does not
+     * answer must not hold the page with it.
+     *
+     * @return array{0: float, 1: float, 2: float, 3: float}|null
+     */
+    public static function knownBoxFor(ProspectSearch $search): ?array
+    {
+        if ($search->radius_km && $search->center_lat !== null && $search->center_lng !== null) {
+            return self::circleBox($search->center_lat, $search->center_lng, $search->radius_km);
+        }
+
+        return Cache::get("prospecting:municipality-box:{$search->municipality_id}");
+    }
+
     /** @return array{0: float, 1: float} [lat, lng] */
     public static function centreOf(array $box): array
     {

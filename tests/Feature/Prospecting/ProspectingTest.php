@@ -561,3 +561,52 @@ test('CNPJá is read page by page with its cursor, and no further than the busin
         ->and($search->prospects()->count())->toBe(15)
         ->and($search->stats['cnpj_total'])->toBe(500);
 });
+
+test('a running search reports the websites read so far, and the map gets every business the list keeps', function () {
+    $user = prospectingUser();
+    $stranger = prospectingUser();
+    $search = ProspectSearch::create([
+        'tenant_id' => $user->tenant_id, 'user_id' => $user->id, 'query' => 'x', 'municipality_id' => PASSO_FUNDO,
+        'municipality_name' => 'Passo Fundo', 'uf' => 'RS', 'max_results' => 50, 'status' => SearchStatus::Enriching,
+    ]);
+    $row = fn (array $attrs) => Prospect::create([
+        'tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'sources' => ['cnpj'],
+        'status' => ProspectStatus::New, 'crawl_status' => CrawlStatus::Skipped, ...$attrs,
+    ]);
+
+    $row(['name' => 'Bravo Odonto', 'lat' => -28.26, 'lng' => -52.40, 'crawl_status' => CrawlStatus::Done, 'whatsapp_status' => 'confirmed']);
+    $row(['name' => 'Alfa Dental', 'lat' => -28.25, 'lng' => -52.41, 'crawl_status' => CrawlStatus::Pending]);
+    $row(['name' => 'Charlie Sorriso', 'lat' => -28.27, 'lng' => -52.39, 'crawl_status' => CrawlStatus::Skipped, 'crawl_error' => 'robots', 'whatsapp_status' => 'probable']);
+    $row(['name' => 'Delta sem mapa', 'status' => ProspectStatus::Known]);
+
+    $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}")
+        ->assertOk()
+        ->assertJsonPath('progress.prospects', 4)
+        ->assertJsonPath('progress.websites', 3)
+        ->assertJsonPath('progress.websites_read', 2)
+        ->assertJsonPath('progress.whatsapp_confirmed', 1)
+        ->assertJsonPath('progress.whatsapp_probable', 1)
+        ->assertJsonPath('progress.known', 1)
+        ->assertJsonPath('area', null);
+
+    // The city's box, once a search has cached it, frames the map.
+    Illuminate\Support\Facades\Cache::forever('prospecting:municipality-box:'.PASSO_FUNDO, [-52.5, -28.35, -52.3, -28.15]);
+    $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}")->assertJsonPath('area', [-52.5, -28.35, -52.3, -28.15]);
+
+    // The map: every business with coordinates, under the list's filters.
+    $points = $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}/points")->assertOk()->json('data');
+    expect(collect($points)->pluck('name')->all())->toBe(['Bravo Odonto', 'Alfa Dental', 'Charlie Sorriso'])
+        ->and($points[0])->toMatchArray(['lat' => -28.26, 'lng' => -52.4, 'whatsapp_status' => 'confirmed', 'status' => 'new']);
+
+    $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}/points?whatsapp[]=probable")
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('data.0.name', 'Charlie Sorriso');
+
+    // The list can be read by name as well as by reach.
+    $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}/prospects?sort=name")
+        ->assertJsonPath('data.0.name', 'Alfa Dental');
+    $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}/prospects")
+        ->assertJsonPath('data.0.name', 'Bravo Odonto');
+
+    $this->actingAs($stranger)->getJson("/api/prospecting/searches/{$search->id}/points")->assertNotFound();
+});

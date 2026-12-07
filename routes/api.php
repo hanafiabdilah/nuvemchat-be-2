@@ -734,6 +734,7 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
                 Route::get('/searches/{id}', [ProspectingController::class, 'show'])->whereNumber('id');
                 Route::delete('/searches/{id}', [ProspectingController::class, 'destroy'])->whereNumber('id');
                 Route::get('/searches/{id}/prospects', [ProspectingController::class, 'prospects'])->whereNumber('id');
+                Route::get('/searches/{id}/points', [ProspectingController::class, 'points'])->whereNumber('id');
                 Route::post('/prospects/import', [ProspectingController::class, 'import'])->middleware('permission:leads.manage', 'permission:customers.update');
                 Route::get('/prospects/{id}', [ProspectingController::class, 'prospect'])->whereNumber('id');
                 Route::post('/prospects/{id}/discard', [ProspectingController::class, 'discard'])->whereNumber('id');

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Prospecting;
 
+use App\Enums\Prospecting\CrawlStatus;
 use App\Enums\Prospecting\ProspectStatus;
 use App\Enums\Prospecting\SearchStatus;
 use App\Http\Controllers\Controller;
@@ -15,6 +16,7 @@ use App\Services\Prospecting\ProspectingBilling;
 use App\Services\Prospecting\ProspectingCatalog;
 use App\Services\Prospecting\ProspectingConfig;
 use App\Services\Prospecting\ProspectingService;
+use App\Services\Prospecting\SearchArea;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -143,7 +145,55 @@ class ProspectingController extends Controller
 
     public function show(Request $request, string $id)
     {
-        return new ProspectSearchResource($this->search($request, $id)->load('user:id,name'));
+        $search = $this->search($request, $id)->load('user:id,name');
+
+        return (new ProspectSearchResource($search))->additional([
+            'progress' => $this->progress($search),
+            // [minLng, minLat, maxLng, maxLat], so the map frames the city before any business lands.
+            'area' => SearchArea::knownBoxFor($search),
+        ]);
+    }
+
+    /**
+     * Where a search stands right now, counted from its rows rather than its
+     * stats: stats are written when a step ends, and the page that watches a
+     * search run wants the websites read so far and the WhatsApp found so far.
+     */
+    private function progress(ProspectSearch $search): array
+    {
+        $rows = Prospect::query()
+            ->where('prospect_search_id', $search->id)
+            ->selectRaw('crawl_status, whatsapp_status, status, count(*) as total')
+            ->groupBy('crawl_status', 'whatsapp_status', 'status')
+            ->get();
+
+        $count = fn (string $column, string $value) => (int) $rows->filter(fn ($row) => $this->value($row->{$column}) === $value)->sum('total');
+        $crawled = $count('crawl_status', CrawlStatus::Done->value) + $count('crawl_status', CrawlStatus::Failed->value);
+        $pending = $count('crawl_status', CrawlStatus::Pending->value);
+        // A site blocked by robots.txt was still looked at; only one that was
+        // never queued (no website) stays out of "websites".
+        $blocked = Prospect::query()
+            ->where('prospect_search_id', $search->id)
+            ->where('crawl_status', CrawlStatus::Skipped->value)
+            ->where('crawl_error', 'robots')
+            ->count();
+
+        return [
+            'prospects' => (int) $rows->sum('total'),
+            'websites' => $crawled + $pending + $blocked,
+            'websites_read' => $crawled + $blocked,
+            'whatsapp_confirmed' => $count('whatsapp_status', 'confirmed'),
+            'whatsapp_probable' => $count('whatsapp_status', 'probable'),
+            'whatsapp_none' => $count('whatsapp_status', 'none'),
+            'known' => $count('status', ProspectStatus::Known->value),
+            'imported' => $count('status', ProspectStatus::Imported->value),
+            'discarded' => $count('status', ProspectStatus::Discarded->value),
+        ];
+    }
+
+    private function value(mixed $value): string
+    {
+        return $value instanceof \BackedEnum ? (string) $value->value : (string) $value;
     }
 
     public function destroy(Request $request, string $id)
@@ -164,18 +214,67 @@ class ProspectingController extends Controller
     public function prospects(Request $request, string $id)
     {
         $search = $this->search($request, $id);
-
         $data = $request->validate([
+            ...$this->filterRules(),
+            'sort' => ['nullable', Rule::in(['reach', 'name'])],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:200'],
+        ]);
+
+        $query = $this->filtered($search, $data);
+
+        if (($data['sort'] ?? 'reach') === 'name') {
+            $query->orderBy('name');
+        } else {
+            $query->orderByRaw("case whatsapp_status when 'confirmed' then 0 when 'probable' then 1 else 2 end");
+        }
+
+        return ProspectResource::collection($query->orderBy('id')->paginate($data['per_page'] ?? 50));
+    }
+
+    /**
+     * Every business of a search that the list's filters keep, as a point on
+     * the map — the list is paged, the map is not. Only what a marker needs.
+     */
+    public function points(Request $request, string $id)
+    {
+        $search = $this->search($request, $id);
+        $data = $request->validate($this->filterRules());
+
+        $points = $this->filtered($search, $data)
+            ->whereNotNull('lat')
+            ->whereNotNull('lng')
+            ->orderBy('id')
+            ->limit((int) config('prospecting.max_results', 5000))
+            ->get(['id', 'name', 'lat', 'lng', 'whatsapp_status', 'status', 'crawl_status'])
+            ->map(fn (Prospect $prospect) => [
+                'id' => $prospect->id,
+                'name' => $prospect->name,
+                'lat' => (float) $prospect->lat,
+                'lng' => (float) $prospect->lng,
+                'whatsapp_status' => $prospect->whatsapp_status->value,
+                'status' => $prospect->status->value,
+                'crawl_status' => $prospect->crawl_status->value,
+            ]);
+
+        return response()->json(['data' => $points]);
+    }
+
+    private function filterRules(): array
+    {
+        return [
             'status' => ['nullable', 'array'],
             'status.*' => [Rule::enum(ProspectStatus::class)],
             'whatsapp' => ['nullable', 'array'],
             'whatsapp.*' => [Rule::in(['confirmed', 'probable', 'none'])],
             'source' => ['nullable', Rule::in(['cnpj', 'both', 'no_cnpj'])],
             'search' => ['nullable', 'string', 'max:120'],
-            'per_page' => ['nullable', 'integer', 'min:1', 'max:200'],
-        ]);
+        ];
+    }
 
-        $prospects = Prospect::query()
+    /** The list's filters, shared by the list and the map so both show the same businesses. */
+    private function filtered(ProspectSearch $search, array $data)
+    {
+        return Prospect::query()
             ->where('prospect_search_id', $search->id)
             ->when($data['status'] ?? null, fn ($q, $statuses) => $q->whereIn('status', $statuses))
             ->when($data['whatsapp'] ?? null, fn ($q, $values) => $q->whereIn('whatsapp_status', $values))
@@ -189,12 +288,7 @@ class ProspectingController extends Controller
             ->when($data['search'] ?? null, function ($q, $text) {
                 $like = '%'.$text.'%';
                 $q->where(fn ($w) => $w->where('name', 'like', $like)->orWhere('legal_name', 'like', $like)->orWhere('cnpj', 'like', $like));
-            })
-            ->orderByRaw("case whatsapp_status when 'confirmed' then 0 when 'probable' then 1 else 2 end")
-            ->orderBy('id')
-            ->paginate($data['per_page'] ?? 50);
-
-        return ProspectResource::collection($prospects);
+            });
     }
 
     public function prospect(Request $request, string $id)
