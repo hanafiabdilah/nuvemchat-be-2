@@ -50,13 +50,25 @@ return [
         'page_size' => 100,
         // Pages read per query beyond what the search's own cap needs (a
         // chain's branches share one business, so a page can hold fewer
-        // businesses than records). CNPJá charges one credit per ten records.
+        // businesses than records). Every record those pages return is
+        // billed: one cached query per record, at least one per page
+        // (CNPJá Metering Rules, 2026-12-01).
         'extra_pages' => 2,
         'timeout' => 25,
         // Seconds all of a search's CNPJá pages may take together. A big cap
         // stops here with a warning rather than outliving its job; whatever
         // it did not deliver is refunded like any shortfall.
         'time_budget' => (int) env('CNPJA_TIME_BUDGET', 110),
+
+        // The CNPJá plan's monthly quota of cached queries — the only kind a
+        // search spends — and the day of the month it renews. CNPJá's API has
+        // no endpoint for the quota left, so the Back Office adds up what the
+        // searches themselves recorded (CnpjaUsage) against these numbers.
+        // Both are edited in Back Office → Integrations → Prospecting.
+        'monthly_quota' => (int) env('CNPJA_MONTHLY_QUOTA', 50000),
+        'renewal_day' => (int) env('CNPJA_RENEWAL_DAY', 1),
+        // Share of the quota at which the Health page turns yellow.
+        'warn_pct' => 80,
     ],
 
     'overture' => [

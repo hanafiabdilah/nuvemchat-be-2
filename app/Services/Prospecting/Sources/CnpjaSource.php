@@ -39,20 +39,25 @@ class CnpjaSource
     private const SIZES = ['MICRO' => 'ME', 'SMALL' => 'EPP', 'OTHER' => 'Demais'];
 
     /**
-     * @return array{places: list<FoundPlace>, warnings: list<string>, records: int, total: int|null}
+     * `records` is what arrived; `queries` is what CNPJá bills for it — one
+     * per record, at least one per page read, so an empty search still costs
+     * one. That second number is the one the Back Office adds up against the
+     * monthly quota (CnpjaUsage).
+     *
+     * @return array{places: list<FoundPlace>, warnings: list<string>, records: int, queries: int, total: int|null}
      */
     public function search(ProspectSearch $search): array
     {
         $key = ProspectingConfig::cnpjaApiKey();
 
         if ($key === null) {
-            return ['places' => [], 'warnings' => ['cnpj_not_configured'], 'records' => 0, 'total' => null];
+            return ['places' => [], 'warnings' => ['cnpj_not_configured'], 'records' => 0, 'queries' => 0, 'total' => null];
         }
 
         $cnaes = array_values(array_filter((array) $search->cnaes, fn ($id) => is_string($id) && ProspectingCatalog::isCnae($id)));
 
         if ($cnaes === []) {
-            return ['places' => [], 'warnings' => ['cnpj_no_activities'], 'records' => 0, 'total' => null];
+            return ['places' => [], 'warnings' => ['cnpj_no_activities'], 'records' => 0, 'queries' => 0, 'total' => null];
         }
 
         $query = [
@@ -82,11 +87,12 @@ class CnpjaSource
         $places = [];
         $roots = [];
         $records = 0;
+        $queries = 0;
         $total = null;
         $warnings = [];
 
         try {
-            foreach ($this->pages($key, $query, $search->max_results, $roots, $total) as $record) {
+            foreach ($this->pages($key, $query, $search->max_results, $roots, $total, $queries) as $record) {
                 $records++;
                 $place = $this->place($record);
 
@@ -110,15 +116,19 @@ class CnpjaSource
             $warnings[] = $e->reason;
         }
 
-        return ['places' => array_values($places), 'warnings' => $warnings, 'records' => $records, 'total' => $total];
+        return ['places' => array_values($places), 'warnings' => $warnings, 'records' => $records, 'queries' => $queries, 'total' => $total];
     }
 
     /**
      * @param  array<string, string>  $query
      * @param  array<string, true>  $roots  filled by the caller as records arrive
+     * @param  int  $queries  what CNPJá bills for the pages read: one per
+     *                        record, at least one per page. A refused page
+     *                        (4xx) or a failure (5xx) is not billed and never
+     *                        reaches this count.
      * @return \Generator<int, array<string, mixed>>
      */
-    private function pages(string $key, array $query, int $wanted, array &$roots, ?int &$total): \Generator
+    private function pages(string $key, array $query, int $wanted, array &$roots, ?int &$total, int &$queries): \Generator
     {
         $config = config('prospecting.cnpja');
         $size = max(1, min(1000, $wanted));
@@ -136,6 +146,8 @@ class CnpjaSource
             if ($page === 0 && is_numeric($response['total'] ?? null)) {
                 $total = (int) $response['total'];
             }
+
+            $queries += max(1, count((array) ($response['records'] ?? [])));
 
             foreach ((array) ($response['records'] ?? []) as $record) {
                 if (is_array($record)) {

@@ -1503,8 +1503,10 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
             Route::get('/numbers/test', [AdminNumbersController::class, 'test']);
             Route::get('/numbers/webhook', [AdminNumbersController::class, 'webhook']);
             Route::post('/numbers/webhook', [AdminNumbersController::class, 'registerWebhook']);
-            // Prospecting: proves the CNPJá key and shows its credits.
+            // Prospecting: proves the CNPJá key, and how much of its monthly
+            // quota this period's searches have spent.
             Route::get('/prospecting/test', [AdminProspectingController::class, 'test']);
+            Route::get('/prospecting/usage', [AdminProspectingController::class, 'usage']);
 
             // WhatsApp message logs + issued OTPs (monitoring).
             Route::get('/whatsapp-logs', [AdminWhatsappLogController::class, 'index']);

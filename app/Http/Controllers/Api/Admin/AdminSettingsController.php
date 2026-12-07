@@ -83,6 +83,10 @@ class AdminSettingsController extends Controller
                     'enabled' => ProspectingConfig::enabled(),
                     // Per business delivered, in the platform's base currency.
                     'price_cents' => ProspectingConfig::basePriceCents(),
+                    // Copied from the CNPJá plan by hand: their API does not
+                    // expose the quota, and CnpjaUsage measures against these.
+                    'cnpja_monthly_quota' => ProspectingConfig::cnpjaMonthlyQuota(),
+                    'cnpja_renewal_day' => ProspectingConfig::cnpjaRenewalDay(),
                 ],
                 // Legacy alias kept so a Back Office build from before the API Way
                 // rebrand keeps rendering this section. Drop once all clients update.
@@ -233,6 +237,8 @@ class AdminSettingsController extends Controller
             'prospecting' => ['sometimes', 'array'],
             'prospecting.cnpja_api_key' => ['nullable', 'string', 'max:512'],
             'prospecting.price_cents' => ['sometimes', 'integer', 'min:0', 'max:100000'],
+            'prospecting.cnpja_monthly_quota' => ['sometimes', 'integer', 'min:0', 'max:100000000'],
+            'prospecting.cnpja_renewal_day' => ['sometimes', 'integer', 'min:1', 'max:28'],
             'apiway_numbers' => ['sometimes', 'array'],
             'apiway_numbers.base_url' => ['sometimes', 'url', 'max:255'],
             'apiway_numbers.token' => ['nullable', 'string', 'max:512'],
@@ -352,6 +358,12 @@ class AdminSettingsController extends Controller
             }
             if (array_key_exists('price_cents', $validated['prospecting'])) {
                 Setting::set(ProspectingConfig::KEY_PRICE_CENTS, (string) (int) $validated['prospecting']['price_cents']);
+            }
+            if (array_key_exists('cnpja_monthly_quota', $validated['prospecting'])) {
+                Setting::set(ProspectingConfig::KEY_CNPJA_MONTHLY_QUOTA, (string) (int) $validated['prospecting']['cnpja_monthly_quota']);
+            }
+            if (array_key_exists('cnpja_renewal_day', $validated['prospecting'])) {
+                Setting::set(ProspectingConfig::KEY_CNPJA_RENEWAL_DAY, (string) (int) $validated['prospecting']['cnpja_renewal_day']);
             }
         }
 

@@ -110,9 +110,17 @@ class ProspectingService
             $search->addWarning($warning);
         }
 
+        // Read against kept: `cnpj_records` arrived, `cnpj_queries` is what
+        // CNPJá billed for them (CnpjaUsage adds these up against the monthly
+        // quota), `cnpj_places` the establishments left after duplicates and
+        // the cap, and — once merged — `cnpj_businesses` the ones that made it
+        // into the list. Branches of one company are one business, so the
+        // gap between the first and the last is what reading paid for and
+        // the workspace never saw.
         $search->addStats([
             'cnpj_total' => $cnpj['total'] ?? null,
             'cnpj_records' => $cnpj['records'],
+            'cnpj_queries' => $cnpj['queries'],
             'cnpj_places' => count($cnpj['places']),
             'overture_places' => count($overture['places']),
         ]);
@@ -144,7 +152,10 @@ class ProspectingService
 
         $this->known->mark($search->tenant_id, $prospects);
 
-        $search->addStats(['prospects' => count($prospects)]);
+        $search->addStats([
+            'prospects' => count($prospects),
+            'cnpj_businesses' => count(array_filter($rows, fn (array $row) => ($row['cnpj_root'] ?? null) !== null)),
+        ]);
         $pending = array_filter($prospects, fn (Prospect $p) => $p->crawl_status === CrawlStatus::Pending);
 
         if ($pending === []) {

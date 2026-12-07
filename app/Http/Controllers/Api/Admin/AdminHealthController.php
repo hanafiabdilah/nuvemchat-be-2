@@ -57,6 +57,7 @@ class AdminHealthController extends Controller
                 $this->platformUrl(),
                 $this->mobilePush(),
                 $this->metaAdAccounts(),
+                $this->cnpjaQuota(),
             ],
         );
 
@@ -820,6 +821,54 @@ class AdminHealthController extends Controller
                 'error' => $account->last_error,
             ])->values()->all()],
         );
+    }
+
+    /**
+     * The CNPJá quota the prospecting searches spend.
+     *
+     * Past it (with no overage budget) CNPJá refuses with 402 and every search
+     * loses its CNPJ half without failing — workspaces get fewer businesses
+     * and nothing says why. Yellow from `warn_pct` of the quota, red at 100%.
+     * An estimate rebuilt from the searches (CnpjaUsage); CNPJá's dashboard
+     * is the meter of record.
+     */
+    private function cnpjaQuota(): array
+    {
+        $label = 'CNPJá quota (prospecting)';
+
+        if (! \App\Services\Prospecting\ProspectingConfig::enabled() || ! \App\Services\Prospecting\ProspectingConfig::cnpjAvailable()) {
+            return $this->check('prospecting:cnpja-quota', 'Integrations', $label, 'ok', 'Off',
+                'Prospecting is switched off or has no CNPJá key, so no quota is being spent.');
+        }
+
+        $usage = app(\App\Services\Prospecting\CnpjaUsage::class)->summary();
+        $value = number_format($usage['used'], 0, ',', '.').' / '.number_format($usage['quota'], 0, ',', '.');
+        $renews = \Carbon\CarbonImmutable::parse($usage['period_end'])->format('d/m');
+        $meta = ['used' => $usage['used'], 'quota' => $usage['quota'], 'pct' => $usage['pct'], 'period_end' => $usage['period_end'],
+            'rows' => array_map(fn (array $row) => [
+                'tenant_id' => $row['tenant_id'],
+                'tenant' => $row['tenant'],
+                'searches' => $row['searches'],
+                'queries' => $row['queries'],
+            ], array_slice($usage['tenants'], 0, 5))];
+
+        if ($usage['quota'] === 0) {
+            return $this->check('prospecting:cnpja-quota', 'Integrations', $label, 'warn', $value,
+                'The monthly quota is set to 0 in Integrations → Prospecting, so usage cannot be measured. Copy the cached-query quota from the CNPJá plan.', $meta);
+        }
+
+        if ($usage['used'] >= $usage['quota']) {
+            return $this->check('prospecting:cnpja-quota', 'Integrations', $label, 'down', $value,
+                "This period's searches have used the whole cached-query quota (renews {$renews}). Unless the CNPJá account has an overage budget, CNPJá now refuses searches and workspaces get map listings only. Add cache packs or an overage budget in CNPJá.", $meta);
+        }
+
+        if ($usage['pct'] !== null && $usage['pct'] >= $usage['warn_pct']) {
+            return $this->check('prospecting:cnpja-quota', 'Integrations', $label, 'warn', $value,
+                "{$usage['pct']}% of the cached-query quota used (renews {$renews}). Add cache packs (R\$ 1 per 1,000) or an overage budget in CNPJá before it runs out.", $meta);
+        }
+
+        return $this->check('prospecting:cnpja-quota', 'Integrations', $label, 'ok', $value,
+            "Cached queries spent by prospecting searches this period (renews {$renews}). An estimate from the searches; CNPJá's dashboard is the meter of record.", $meta);
     }
 
     private function check(

@@ -3,20 +3,33 @@
 namespace App\Http\Controllers\Api\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Services\Prospecting\CnpjaUsage;
 use App\Services\Prospecting\ProspectingConfig;
 use Illuminate\Support\Facades\Http;
 use Throwable;
 
 /**
- * Back Office → Integrations → Prospecting: proving the CNPJá key works.
+ * Back Office → Integrations → Prospecting: proving the CNPJá key works, and
+ * how much of its monthly quota the searches have spent.
  *
- * Calls `GET /v2/lists`, a list operation, which CNPJá's Metering Rules make
- * free. API v2 has no endpoint for the remaining quota — usage is only shown
- * in CNPJá's own dashboard (Settings › Usage) — so this proves the key, not
- * the balance. Operators see CNPJá's own words on failure: they fix it.
+ * The test calls `GET /v2/lists`, a list operation, which CNPJá's Metering
+ * Rules make free. API v2 has no endpoint for the remaining quota, so the
+ * usage is rebuilt from the searches' own records (CnpjaUsage). Operators see
+ * CNPJá's own words on failure: they fix it.
  */
 class AdminProspectingController extends Controller
 {
+    public function usage(CnpjaUsage $usage)
+    {
+        return response()->json([
+            'data' => [
+                ...$usage->summary(),
+                'configured' => ProspectingConfig::cnpjAvailable(),
+                'enabled' => ProspectingConfig::enabled(),
+            ],
+        ]);
+    }
+
     public function test()
     {
         $key = ProspectingConfig::cnpjaApiKey();

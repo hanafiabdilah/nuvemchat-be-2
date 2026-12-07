@@ -630,7 +630,30 @@ test('CNPJá is read page by page with its cursor, and no further than the busin
         ->and($sent[0]['company.taxRegime.type.code.in'])->not->toContain('SIMEI')
         ->and($sent[1]->data())->toBe(['cursor' => 'page-2'])
         ->and($search->prospects()->count())->toBe(15)
-        ->and($search->stats['cnpj_total'])->toBe(500);
+        ->and($search->stats['cnpj_total'])->toBe(500)
+        // Read against kept: both pages were billed in full (20 cached
+        // queries), five of those records were dropped past the cap.
+        ->and($search->stats['cnpj_records'])->toBe(20)
+        ->and($search->stats['cnpj_queries'])->toBe(20)
+        ->and($search->stats['cnpj_places'])->toBe(15)
+        ->and($search->stats['cnpj_businesses'])->toBe(15);
+});
+
+test('an empty CNPJá page still costs one cached query', function () {
+    config(['prospecting.enabled' => true]);
+    $user = prospectingUser();
+    Setting::set(ProspectingConfig::KEY_CNPJA_API_KEY, 'cnpja-key');
+    fakeDuckdb([]);
+    fakeRegister([]);
+
+    $response = $this->actingAs($user)->postJson('/api/prospecting/searches', [
+        'query' => 'informática', 'municipality_id' => PASSO_FUNDO, 'cnaes' => ['4751201'],
+    ])->assertCreated();
+
+    $search = ProspectSearch::find($response->json('data.id'));
+
+    expect($search->stats['cnpj_records'])->toBe(0)
+        ->and($search->stats['cnpj_queries'])->toBe(1);
 });
 
 test('a running search reports the websites read so far, and the map gets every business the list keeps', function () {
