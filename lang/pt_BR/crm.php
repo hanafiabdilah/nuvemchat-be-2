@@ -51,6 +51,11 @@ return [
         'not_convertible' => 'Só um lead em aberto pode ser convertido em negócio.',
     ],
 
+    'lead_groups' => [
+        'not_found' => 'Grupo não encontrado.',
+        'deleted' => 'Grupo excluído. Os leads dele ficaram sem grupo.',
+    ],
+
     'deals' => [
         'not_found' => 'Negócio não encontrado.',
         'deleted' => 'Negócio excluído.',

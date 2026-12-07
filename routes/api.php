@@ -88,6 +88,7 @@ use App\Http\Controllers\Api\Crm\CustomerSalesController;
 use App\Http\Controllers\Api\Crm\CustomFieldController;
 use App\Http\Controllers\Api\Crm\DealController;
 use App\Http\Controllers\Api\Crm\LeadController;
+use App\Http\Controllers\Api\Crm\LeadGroupController;
 use App\Http\Controllers\Api\Crm\LeadScoringController;
 use App\Http\Controllers\Api\Crm\PipelineController;
 use App\Http\Controllers\Api\Crm\SavedViewController;
@@ -733,14 +734,14 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
                 Route::get('/searches/{id}', [ProspectingController::class, 'show'])->whereNumber('id');
                 Route::delete('/searches/{id}', [ProspectingController::class, 'destroy'])->whereNumber('id');
                 Route::get('/searches/{id}/prospects', [ProspectingController::class, 'prospects'])->whereNumber('id');
-                Route::post('/prospects/import', [ProspectingController::class, 'import'])->middleware('permission:companies.manage', 'permission:customers.update');
+                Route::post('/prospects/import', [ProspectingController::class, 'import'])->middleware('permission:leads.manage', 'permission:customers.update');
                 Route::get('/prospects/{id}', [ProspectingController::class, 'prospect'])->whereNumber('id');
                 Route::post('/prospects/{id}/discard', [ProspectingController::class, 'discard'])->whereNumber('id');
             });
             // CRM data out, as CSV.
             Route::get('/crm/export/{entity}', [CrmExportController::class, 'download'])
                 ->middleware(['permission:crm-data.export', 'throttle:20,1']);
-            Route::get('/crm/custom-fields', [CustomFieldController::class, 'index'])->middleware('permission:customers.view|companies.view');
+            Route::get('/crm/custom-fields', [CustomFieldController::class, 'index'])->middleware('permission:customers.view|leads.view');
             Route::middleware('permission:crm-settings.manage')->group(function () {
                 Route::post('/crm/custom-fields', [CustomFieldController::class, 'store']);
                 Route::put('/crm/custom-fields/{id}', [CustomFieldController::class, 'update']);
@@ -795,6 +796,16 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
             Route::post('/leads/bulk', [CrmBulkController::class, 'leads'])->middleware(['permission:leads.manage|leads.delete', 'throttle:30,1']);
             Route::post('/deals/bulk', [CrmBulkController::class, 'deals'])->middleware(['permission:deals.manage|deals.delete', 'throttle:30,1']);
             Route::post('/crm/tasks/bulk', [CrmBulkController::class, 'tasks'])->middleware(['permission:crm-tasks.manage', 'throttle:30,1']);
+
+            // Groups of leads (a chain and its branches, a region…). What the
+            // Companies page used to be: a lead is the business itself.
+            Route::prefix('lead-groups')->group(function () {
+                Route::get('/', [LeadGroupController::class, 'index'])->middleware('permission:leads.view');
+                Route::post('/', [LeadGroupController::class, 'store'])->middleware('permission:leads.manage');
+                Route::get('/{id}', [LeadGroupController::class, 'show'])->middleware('permission:leads.view');
+                Route::put('/{id}', [LeadGroupController::class, 'update'])->middleware('permission:leads.manage');
+                Route::delete('/{id}', [LeadGroupController::class, 'destroy'])->middleware('permission:leads.manage');
+            });
 
             Route::prefix('leads')->group(function () {
                 Route::get('/', [LeadController::class, 'index'])->middleware('permission:leads.view');

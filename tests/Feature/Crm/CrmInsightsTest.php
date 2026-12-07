@@ -229,7 +229,7 @@ test('exports are CSV with formulas defused, need the export permission, and are
     $this->actingAs($user)->get('/api/crm/export/secrets')->assertNotFound();
 });
 
-test('customers come in from a spreadsheet: matched by phone, filled not overwritten, companies created', function () {
+test('customers come in from a spreadsheet: matched by phone, filled not overwritten', function () {
     $user = insightsUser();
     $existing = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Rina Asli', 'phone' => '5511900000301', 'status' => 'new']);
 
@@ -242,7 +242,8 @@ test('customers come in from a spreadsheet: matched by phone, filled not overwri
         'file' => UploadedFile::fake()->createWithContent('customers.csv', $csv),
     ])->assertOk()->json();
 
-    expect($preview['mapping'])->toMatchArray(['name' => 0, 'phone' => 1, 'email' => 2, 'company' => 3, 'status' => 4, 'owner' => 5])
+    expect($preview['mapping'])->toMatchArray(['name' => 0, 'phone' => 1, 'email' => 2, 'status' => 4, 'owner' => 5])
+        ->and($preview['mapping'])->not->toHaveKey('company')
         ->and($preview['total_rows'])->toBe(3);
 
     $report = $this->actingAs($user)->postJson('/api/customers/import', [
@@ -254,14 +255,13 @@ test('customers come in from a spreadsheet: matched by phone, filled not overwri
     $existing->refresh();
     expect($existing->name)->toBe('Rina Asli')
         ->and($existing->email)->toBe('rina@example.com')
-        ->and($existing->company?->name)->toBe('PT Maju')
+        ->and($existing->company_id)->toBeNull()
         ->and($existing->owner_user_id)->toBeNull();
 
     $joko = Customer::where('name', 'Joko')->first();
     expect($joko->source)->toBe('import')
         ->and($joko->status->value)->toBe('prospect')
         ->and($joko->owner_user_id)->toBe($user->id)
-        ->and($joko->company_id)->toBe($existing->company_id)
         ->and(collect($report['rows'])->pluck('message')->implode(' '))->toContain('nobody@example.com');
 
     $member = CrmFixtures::user(CrmFixtures::EDITOR, $user->tenant, 'Member');

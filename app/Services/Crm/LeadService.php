@@ -8,6 +8,7 @@ use App\Models\CrmActivity;
 use App\Models\CrmTask;
 use App\Models\Deal;
 use App\Models\Lead;
+use App\Models\LeadGroup;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -19,7 +20,13 @@ use Illuminate\Validation\ValidationException;
  */
 class LeadService
 {
-    private const TRACKED = ['title', 'score', 'source', 'value_cents', 'owner_user_id'];
+    private const TRACKED = [
+        'title', 'score', 'source', 'value_cents', 'owner_user_id', 'group_id',
+        'tax_id', 'website', 'email', 'phone', 'address', 'industry',
+    ];
+
+    /** The business details a lead carries, written as given. */
+    private const DETAILS = ['tax_id', 'website', 'email', 'phone', 'address', 'industry'];
 
     public function __construct(
         private readonly DealService $deals,
@@ -44,6 +51,16 @@ class LeadService
             'value_cents' => [...$sometimes, 'nullable', 'integer', 'min:0', 'max:1000000000000000'],
             'owner_user_id' => [...$sometimes, 'nullable', 'integer', Rule::exists('users', 'id')->where('tenant_id', $tenantId)],
             'disqualified_reason' => [...$sometimes, 'nullable', 'string', 'max:255'],
+            'group_id' => [...$sometimes, 'nullable', 'integer', Rule::exists('crm_lead_groups', 'id')->where('tenant_id', $tenantId)],
+            // A group typed in the lead form that does not exist yet.
+            'group_name' => ['nullable', 'string', 'max:255'],
+            'tax_id' => [...$sometimes, 'nullable', 'string', 'max:32'],
+            'website' => [...$sometimes, 'nullable', 'string', 'max:255'],
+            'email' => [...$sometimes, 'nullable', 'email', 'max:255'],
+            'phone' => [...$sometimes, 'nullable', 'string', 'max:32'],
+            'address' => [...$sometimes, 'nullable', 'string', 'max:1000'],
+            'industry' => [...$sometimes, 'nullable', 'string', 'max:255'],
+            'custom_fields' => [...$sometimes, 'nullable', 'array'],
             'customer_id' => ['nullable', 'integer'],
             'conversation_id' => ['nullable', 'integer'],
             'customer' => ['nullable', 'array'],
@@ -84,6 +101,9 @@ class LeadService
             $lead = Lead::create([
                 'tenant_id' => $tenantId,
                 'customer_id' => $customer->id,
+                'group_id' => LeadGroups::resolve($tenantId, $data, $actor),
+                ...collect($data)->only(self::DETAILS)->map(fn ($value) => self::clean($value))->all(),
+                'custom_fields' => CustomFields::apply($tenantId, 'lead', [], $data['custom_fields'] ?? []) ?: null,
                 'title' => $data['title'],
                 'description' => $data['description'] ?? null,
                 'status' => $data['status'] ?? LeadStatus::New->value,
@@ -119,7 +139,7 @@ class LeadService
 
         CrmNotifier::changed($lead);
 
-        return $lead->fresh(['customer', 'owner']);
+        return $lead->fresh(['customer', 'owner', 'group']);
     }
 
     /**
@@ -142,7 +162,21 @@ class LeadService
         $previousStatus = $lead->status;
         $previousOwner = $lead->owner_user_id;
 
-        $lead->fill(collect($data)->only([...self::TRACKED, 'description', 'status', 'disqualified_reason'])->all());
+        if (array_key_exists('group_id', $data) || filled($data['group_name'] ?? null)) {
+            $data['group_id'] = LeadGroups::resolve($lead->tenant_id, $data, $actor);
+        }
+
+        foreach (self::DETAILS as $field) {
+            if (array_key_exists($field, $data)) {
+                $data[$field] = self::clean($data[$field]);
+            }
+        }
+
+        if (array_key_exists('custom_fields', $data)) {
+            $data['custom_fields'] = CustomFields::apply($lead->tenant_id, 'lead', $lead->custom_fields ?? [], $data['custom_fields'] ?? []) ?: null;
+        }
+
+        $lead->fill(collect($data)->only([...self::TRACKED, 'description', 'status', 'disqualified_reason', 'custom_fields'])->all());
 
         if ($lead->status !== LeadStatus::Disqualified) {
             $lead->disqualified_reason = null;
@@ -177,7 +211,7 @@ class LeadService
 
         CrmNotifier::changed($lead);
 
-        return $lead->fresh(['customer', 'owner']);
+        return $lead->fresh(['customer', 'owner', 'group']);
     }
 
     /**
@@ -239,6 +273,13 @@ class LeadService
         CrmNotifier::changed($lead);
     }
 
+    private static function clean(mixed $value): ?string
+    {
+        $value = is_string($value) ? trim($value) : $value;
+
+        return $value === '' || $value === null ? null : (string) $value;
+    }
+
     /** @return array<string, mixed> */
     private function snapshot(Lead $lead): array
     {
@@ -248,7 +289,7 @@ class LeadService
     /** @param  array<string, array<string, mixed>>  $changes */
     private function nameChanges(array &$changes): void
     {
-        foreach (['owner_user_id' => User::class] as $field => $model) {
+        foreach (['owner_user_id' => User::class, 'group_id' => LeadGroup::class] as $field => $model) {
             if (isset($changes[$field])) {
                 $changes[$field]['from_name'] = $changes[$field]['from'] ? $model::find($changes[$field]['from'])?->name : null;
                 $changes[$field]['to_name'] = $changes[$field]['to'] ? $model::find($changes[$field]['to'])?->name : null;

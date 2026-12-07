@@ -8,6 +8,7 @@ use App\Http\Resources\Crm\CrmPresenter;
 use App\Models\CrmActivity;
 use App\Models\CrmTask;
 use App\Models\Lead;
+use App\Services\Crm\CustomFields;
 use App\Services\Crm\LeadService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
@@ -29,6 +30,8 @@ class LeadController extends Controller
             'status.*' => [Rule::in(LeadStatus::values())],
             'owner' => ['nullable', 'string', 'max:20'],
             'customer_id' => ['nullable', 'integer'],
+            // A group id, or `none` for leads outside every group.
+            'group' => ['nullable', 'string', 'max:20'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
         ]);
 
@@ -36,11 +39,19 @@ class LeadController extends Controller
 
         $page = Lead::query()
             ->visibleTo($user)
-            ->with(['customer:id,name,status', 'owner:id,name,avatar_path'])
+            ->with(['customer:id,name,status', 'owner:id,name,avatar_path', 'group:id,name'])
             ->when($data['search'] ?? null, function (Builder $q, string $search) {
                 $like = '%'.$search.'%';
-                $q->where(fn (Builder $w) => $w->where('title', 'like', $like)->orWhereHas('customer', fn (Builder $c) => $c->where('name', 'like', $like)));
+                $q->where(fn (Builder $w) => $w
+                    ->where('title', 'like', $like)
+                    ->orWhere('tax_id', 'like', $like)
+                    ->orWhere('website', 'like', $like)
+                    ->orWhere('phone', 'like', $like)
+                    ->orWhereHas('customer', fn (Builder $c) => $c->where('name', 'like', $like)));
             })
+            ->when($data['group'] ?? null, fn (Builder $q, string $group) => $group === 'none'
+                ? $q->whereNull('group_id')
+                : $q->where('group_id', (int) $group))
             ->when($data['status'] ?? null, fn (Builder $q, array $status) => $q->whereIn('status', $status))
             ->when($data['customer_id'] ?? null, fn (Builder $q, int $customer) => $q->where('customer_id', $customer))
             ->when($data['owner'] ?? null, function (Builder $q, string $owner) use ($user) {
@@ -62,10 +73,11 @@ class LeadController extends Controller
     public function show(Request $request, string $id)
     {
         $lead = $this->visible($request, $id);
-        $lead->load(['customer', 'owner']);
+        $lead->load(['customer', 'owner', 'group']);
 
         return response()->json([
             'data' => CrmPresenter::lead($lead),
+            'custom_field_definitions' => CustomFields::definitions($lead->tenant_id, 'lead')->map->only(['key', 'label', 'type', 'options'])->values(),
             'activities' => CrmActivity::query()->where('subject_type', 'lead')->where('subject_id', $lead->id)
                 ->with('user:id,name')->orderByDesc('occurred_at')->orderByDesc('id')->limit(100)->get()
                 ->map(fn ($activity) => CrmPresenter::activity($activity))->values(),

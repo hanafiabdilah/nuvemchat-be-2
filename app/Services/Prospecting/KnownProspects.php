@@ -3,15 +3,15 @@
 namespace App\Services\Prospecting;
 
 use App\Enums\Prospecting\ProspectStatus;
-use App\Models\Company;
 use App\Models\Contact;
 use App\Models\Customer;
+use App\Models\Lead;
 use App\Models\Prospect;
 use App\Support\PhoneVariants;
 
 /**
- * Whether the workspace already knows a prospect: a company with its website
- * domain or phone, a customer or a channel contact with one of its numbers.
+ * Whether the workspace already knows a prospect: a lead with its website
+ * domain, CNPJ or phone, a customer or a channel contact with one of its numbers.
  *
  * Known prospects stay on the list — the person running the search should see
  * "that one is already a customer" rather than wonder where it went — but they
@@ -52,18 +52,27 @@ class KnownProspects
             ->whereIn('phone', $numbers)
             ->get(['id', 'name', 'phone']);
 
-        $companies = Company::query()
+        $cnpjs = $prospects->map(fn (Prospect $p) => $p->cnpj ?? $p->website_cnpj)->filter()->unique()->values()->all();
+
+        // A lead's website is a URL, so its domain is read here; the rest
+        // match in the query.
+        $leads = Lead::query()
             ->where('tenant_id', $tenantId)
-            ->where(function ($q) use ($numbers, $domains) {
+            ->where(function ($q) use ($numbers, $cnpjs, $domains) {
                 $q->whereRaw('1 = 0');
-                if ($domains !== []) {
-                    $q->orWhereIn('domain', $domains);
-                }
                 if ($numbers !== []) {
                     $q->orWhereIn('phone', $numbers);
                 }
+                // Typed by people, so maybe with punctuation: compared as digits below.
+                if ($cnpjs !== []) {
+                    $q->orWhereNotNull('tax_id');
+                }
+                if ($domains !== []) {
+                    $q->orWhereNotNull('website');
+                }
             })
-            ->get(['id', 'name', 'domain', 'phone']);
+            ->get(['id', 'title', 'website', 'phone', 'tax_id'])
+            ->each(fn (Lead $lead) => $lead->setAttribute('domain', self::domainOf($lead->website)));
 
         $contacts = $numbers === [] ? collect() : Contact::query()
             ->where('tenant_id', $tenantId)
@@ -71,7 +80,7 @@ class KnownProspects
             ->get(['id', 'name', 'external_id', 'customer_id']);
 
         foreach ($prospects as $prospect) {
-            $known = $this->match($prospect, $customers, $companies, $contacts);
+            $known = $this->match($prospect, $customers, $leads, $contacts);
 
             if ($known === null && $prospect->status === ProspectStatus::Known) {
                 continue;
@@ -86,7 +95,7 @@ class KnownProspects
     }
 
     /** @return array<string, mixed>|null */
-    private function match(Prospect $prospect, $customers, $companies, $contacts): ?array
+    private function match(Prospect $prospect, $customers, $leads, $contacts): ?array
     {
         $variants = [];
         foreach ($this->numbersOf($prospect) as $number) {
@@ -95,9 +104,15 @@ class KnownProspects
             }
         }
 
+        $cnpj = preg_replace('/\D/', '', (string) ($prospect->cnpj ?? $prospect->website_cnpj));
+
+        if ($cnpj !== '' && ($lead = $leads->first(fn (Lead $l) => $l->tax_id !== null && preg_replace('/\D/', '', $l->tax_id) === $cnpj))) {
+            return ['type' => 'lead', 'id' => $lead->id, 'name' => $lead->title, 'reason' => 'cnpj', 'value' => $cnpj];
+        }
+
         foreach ($this->domainsOf($prospect) as $domain) {
-            if ($company = $companies->first(fn (Company $c) => $c->domain !== null && strtolower($c->domain) === $domain)) {
-                return ['type' => 'company', 'id' => $company->id, 'name' => $company->name, 'reason' => 'domain', 'value' => $domain];
+            if ($lead = $leads->first(fn (Lead $l) => $l->domain !== null && $l->domain === $domain)) {
+                return ['type' => 'lead', 'id' => $lead->id, 'name' => $lead->title, 'reason' => 'domain', 'value' => $domain];
             }
         }
 
@@ -107,9 +122,9 @@ class KnownProspects
             }
         }
 
-        foreach ($companies as $company) {
-            if ($company->phone !== null && isset($variants[$company->phone])) {
-                return ['type' => 'company', 'id' => $company->id, 'name' => $company->name, 'reason' => 'phone', 'value' => $variants[$company->phone]];
+        foreach ($leads as $lead) {
+            if ($lead->phone !== null && isset($variants[$lead->phone])) {
+                return ['type' => 'lead', 'id' => $lead->id, 'name' => $lead->title, 'reason' => 'phone', 'value' => $variants[$lead->phone]];
             }
         }
 
@@ -131,6 +146,16 @@ class KnownProspects
             ...array_column((array) $prospect->phones, 'number'),
             ...array_column((array) $prospect->whatsapps, 'number'),
         ]));
+    }
+
+    /** The domain a lead's website is compared by — the same reading as a prospect's. */
+    private static function domainOf(?string $website): ?string
+    {
+        if ($website === null || trim($website) === '') {
+            return null;
+        }
+
+        return WebLinks::businessDomain(str_contains($website, '://') ? $website : 'https://'.$website);
     }
 
     /** @return list<string> */

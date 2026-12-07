@@ -8,7 +8,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 
 /**
- * The workspace's own fields on customers and companies: the definitions, and
+ * The workspace's own fields on customers and leads: the definitions, and
  * checking a set of values against them before it is stored.
  */
 class CustomFields

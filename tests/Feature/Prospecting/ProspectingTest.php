@@ -7,6 +7,7 @@ use App\Models\Company;
 use App\Models\CreditTransaction;
 use App\Models\CreditWallet;
 use App\Models\Customer;
+use App\Models\Lead;
 use App\Models\Prospect;
 use App\Models\ProspectSearch;
 use App\Models\Setting;
@@ -341,7 +342,7 @@ test('a radius keeps Overture places inside the circle', function () {
 });
 
 test('prospects the workspace already knows are marked, and importing skips them', function () {
-    $user = prospectingUser(['customers.update']);
+    $user = prospectingUser(['customers.update', 'leads.view', 'leads.manage']);
     Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Cliente antigo', 'phone' => '5554988887777', 'status' => 'customer']);
 
     $search = ProspectSearch::create([
@@ -368,16 +369,30 @@ test('prospects the workspace already knows are marked, and importing skips them
         ->assertJsonPath('data.imported', 1)
         ->assertJsonPath('data.skipped', 1);
 
-    $company = Company::where('name', 'Nova Loja')->first();
-    expect($company->domain)->toBe('novaloja.com.br')
-        ->and($company->phone)->toBe('5554977776666')
-        ->and($company->address)->toBe('Passo Fundo/RS');
+    // The business becomes a lead, about a customer carrying the number to call.
+    $lead = Lead::where('title', 'Nova Loja')->first();
+    expect($lead->website)->toBe('https://novaloja.com.br')
+        ->and($lead->tax_id)->toBe('11222333000181')
+        ->and($lead->phone)->toBe('5554977776666')
+        ->and($lead->industry)->toBe('Informática')
+        ->and($lead->address)->toBe('Passo Fundo/RS')
+        ->and($lead->source)->toBe('prospecting')
+        ->and(Company::where('tenant_id', $user->tenant_id)->count())->toBe(0);
 
-    $customer = Customer::where('company_id', $company->id)->first();
+    $customer = $lead->customer;
     expect($customer->status->value)->toBe('prospect')
         ->and($customer->source)->toBe('prospecting')
         ->and($customer->phone)->toBe('5554977776666')
-        ->and($fresh->fresh()->status)->toBe(ProspectStatus::Imported);
+        ->and($fresh->fresh()->status)->toBe(ProspectStatus::Imported)
+        ->and($fresh->fresh()->lead_id)->toBe($lead->id);
+
+    // A later search finds the same business by its CNPJ, even typed with punctuation.
+    $lead->update(['tax_id' => '11.222.333/0001-81', 'phone' => null, 'website' => null]);
+    $customer->update(['phone' => null]);
+    $again = Prospect::create(['tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'name' => 'Nova Loja Filial', 'sources' => ['cnpj'], 'cnpj' => '11222333000181', 'cnpj_root' => '11222333',
+        'status' => ProspectStatus::New, 'crawl_status' => CrawlStatus::Skipped]);
+    app(App\Services\Prospecting\KnownProspects::class)->mark($user->tenant_id, [$again]);
+    expect($again->fresh()->known)->toMatchArray(['type' => 'lead', 'id' => $lead->id, 'reason' => 'cnpj']);
 });
 
 test('searches are the workspace\'s own, need a city and something to search, and stop when switched off', function () {

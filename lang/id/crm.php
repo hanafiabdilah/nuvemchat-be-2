@@ -51,6 +51,11 @@ return [
         'not_convertible' => 'Hanya lead yang masih terbuka yang bisa dikonversi menjadi deal.',
     ],
 
+    'lead_groups' => [
+        'not_found' => 'Grup tidak ditemukan.',
+        'deleted' => 'Grup dihapus. Lead di dalamnya kini tanpa grup.',
+    ],
+
     'deals' => [
         'not_found' => 'Deal tidak ditemukan.',
         'deleted' => 'Deal dihapus.',

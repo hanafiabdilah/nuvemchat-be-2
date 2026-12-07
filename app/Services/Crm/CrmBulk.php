@@ -29,7 +29,7 @@ final class CrmBulk
 
     public const CUSTOMER_ACTIONS = ['set_status', 'set_owner', 'set_company', 'add_tags', 'remove_tags', 'delete'];
 
-    public const LEAD_ACTIONS = ['set_status', 'set_owner', 'delete'];
+    public const LEAD_ACTIONS = ['set_status', 'set_owner', 'set_group', 'delete'];
 
     public const DEAL_ACTIONS = ['set_owner', 'move_stage', 'delete'];
 
@@ -68,6 +68,7 @@ final class CrmBulk
         $fields = match ($action) {
             'set_status' => $this->leads->validate($actor->tenant_id, ['status' => $value], creating: false),
             'set_owner' => $this->leads->validate($actor->tenant_id, ['owner_user_id' => $value ?: null], creating: false),
+            'set_group' => $this->leads->validate($actor->tenant_id, ['group_id' => $value ?: null], creating: false),
             default => [],
         };
 

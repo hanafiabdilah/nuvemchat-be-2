@@ -230,7 +230,7 @@ class RoleAndPermissionSeeder extends Seeder
             'insights.manage',
 
             // Prospecting: searches that spend CNPJá credits. Owner only by
-            // default; importing also needs companies.manage + customers.update.
+            // default; importing also needs leads.manage + customers.update.
             'prospecting.use',
         ];
 

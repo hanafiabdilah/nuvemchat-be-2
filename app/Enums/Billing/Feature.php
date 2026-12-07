@@ -21,8 +21,8 @@ enum Feature: string
     case WhatsappApi = 'whatsapp_api';
 
     /**
-     * The CRM: one customer above the channel contacts, companies, custom
-     * fields, leads, deals on pipeline boards, tasks with reminders, logged
+     * The CRM: one customer above the channel contacts, custom fields,
+     * leads (the business, in groups), deals on pipeline boards, tasks with reminders, logged
      * activity, segments, reports and automations. Separate from `chat`
      * because a workspace can run a busy support inbox and never sell anything
      * from it — and because it is the natural thing to put on a higher tier.
@@ -174,7 +174,7 @@ enum Feature: string
         return match ($this) {
             self::Chat => 'The omnichannel inbox itself.',
             self::WhatsappApi => 'Marks an API Way workspace. Granted automatically by owning instances — it does NOT gate buying them, which is open to every tenant.',
-            self::Crm => 'Customers across channels, companies, leads, deals on pipeline boards, tasks with reminders, logged activity, segments, reports and automations.',
+            self::Crm => 'Customers across channels, leads and lead groups, deals on pipeline boards, tasks with reminders, logged activity, segments, reports and automations.',
             self::Flow => 'The visual automation builder.',
             self::FlowAssistant => 'Builds and edits flows from a description, in the builder. Runs on the workspace\'s own AI key or one it rents from the platform (charged to its balance), chosen in the builder. Needs `flow` to be of any use.',
             self::AiAgentHub => 'AI agents, handoff and reply suggestions.',
@@ -188,7 +188,7 @@ enum Feature: string
             self::Campaigns => 'Broadcast campaigns, and sending one message to conversations picked in the inbox. Needs `chat`.',
             self::MetaAds => 'Connects the workspace\'s Meta ad accounts and reads the cost of each ad, for ad spend, cost per lead and ROAS in Statistics → Sales and in the operation summary on WhatsApp. Needs `statistics`.',
             self::AiInsights => 'Every resolved conversation is read once by an AI analyst: reviews of each attendant with improvement tips, potential versus lost sales with the reasons, and each customer\'s preferences. Runs on the workspace\'s own AI key or one it rents (charged to its balance).',
-            self::Prospecting => 'Finds businesses by segment and city in the CNPJ register (Brazil) and Overture Maps, reads each one\'s website for its WhatsApp and social profiles, and imports the chosen ones into the CRM as companies. Needs `crm`.',
+            self::Prospecting => 'Finds businesses by segment and city in the CNPJ register (Brazil) and Overture Maps, reads each one\'s website for its WhatsApp and social profiles, and imports the chosen ones into the CRM as leads. Needs `crm`.',
         };
     }
 }

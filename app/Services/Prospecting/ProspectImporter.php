@@ -4,27 +4,28 @@ namespace App\Services\Prospecting;
 
 use App\Enums\Crm\CustomerStatus;
 use App\Enums\Prospecting\ProspectStatus;
-use App\Models\Company;
 use App\Models\Prospect;
 use App\Models\User;
-use App\Services\Crm\CrmTimeline;
 use App\Services\Crm\CustomerService;
+use App\Services\Crm\LeadService;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Turns a prospect into CRM records: a Company (the business) and a Customer
- * with status "prospect" carrying the number to call — the CRM's contact
- * lists, tasks and leads hang off customers, so a company alone would be a
- * name nobody can act on.
+ * Turns a prospect into CRM records: a Lead (the business — its CNPJ,
+ * website, address, segment) and a Customer with status "prospect" carrying
+ * the number to call. A lead is always about a customer: that is who the
+ * conversations, tasks and campaigns reach.
  *
  * Everything the search learnt that has no column of its own (branches,
- * every number with where it came from, the profiles) goes on the company's
- * timeline, so the person who picks it up reads the evidence, not only the
- * conclusion.
+ * every number with where it came from, the profiles) stays on the prospect,
+ * which points at the lead (`prospects.lead_id`).
  */
 class ProspectImporter
 {
-    public function __construct(private readonly CustomerService $customers) {}
+    public function __construct(
+        private readonly CustomerService $customers,
+        private readonly LeadService $leads,
+    ) {}
 
     /** @return array{imported: int, skipped: int} */
     public function import(User $actor, iterable $prospects): array
@@ -53,42 +54,30 @@ class ProspectImporter
             $best = ProspectContacts::best((array) $prospect->whatsapps, (array) $prospect->phones);
             $email = $prospect->emails[0]['address'] ?? null;
 
-            $company = Company::create([
-                'tenant_id' => $actor->tenant_id,
-                'name' => mb_substr($prospect->name, 0, 255),
-                'domain' => $website['domain'] ?? null,
-                'industry' => $prospect->category !== null ? mb_substr($prospect->category, 0, 255) : null,
-                'email' => $email,
-                'phone' => $best,
-                'website' => $website['url'] ?? null,
-                'address' => $this->address($prospect),
-            ]);
-
-            CrmTimeline::record($company, CrmTimeline::CREATED, $actor, [
-                'source' => 'prospecting',
-                'prospect_search_id' => $prospect->prospect_search_id,
-                'cnpj' => $prospect->cnpj ?? $prospect->website_cnpj,
-                'legal_name' => $prospect->legal_name,
-                'branches' => count((array) $prospect->branches),
-                'whatsapp_scope' => $prospect->whatsapp_scope,
-                'whatsapps' => (array) $prospect->whatsapps,
-                'phones' => (array) $prospect->phones,
-                'socials' => (array) $prospect->socials,
-            ]);
-
             $customer = $this->customers->create($actor, [
                 'name' => mb_substr($prospect->name, 0, 255),
                 'phone' => $best,
                 'email' => $email,
-                'company_id' => $company->id,
                 'status' => CustomerStatus::Prospect->value,
                 'source' => 'prospecting',
             ]);
 
+            $lead = $this->leads->create($actor, [
+                'customer_id' => $customer->id,
+                'title' => mb_substr($prospect->name, 0, 255),
+                'source' => 'prospecting',
+                'tax_id' => $prospect->cnpj ?? $prospect->website_cnpj,
+                'website' => $website['url'] ?? null,
+                'email' => $email,
+                'phone' => $best,
+                'address' => $this->address($prospect),
+                'industry' => $prospect->category !== null ? mb_substr($prospect->category, 0, 255) : null,
+            ]);
+
             $prospect->update([
                 'status' => ProspectStatus::Imported,
-                'company_id' => $company->id,
                 'customer_id' => $customer->id,
+                'lead_id' => $lead->id,
                 'imported_at' => now(),
             ]);
         });

@@ -47,6 +47,7 @@ class CrmExportController extends Controller
             'ids.*' => ['integer'],
             'lead_status' => ['nullable', 'array'],
             'lead_status.*' => ['string', 'max:20'],
+            'lead_group' => ['nullable', 'string', 'max:20'],
             'deal_status' => ['nullable', 'string', 'max:10'],
             'pipeline_id' => ['nullable', 'integer'],
         ]);
@@ -140,7 +141,11 @@ class CrmExportController extends Controller
 
     private function leads($out, User $user, array $data, string $timezone): void
     {
-        CsvRow::write($out, ['id', 'title', 'customer', 'customer_phone', 'customer_email', 'status', 'score', 'source', 'value', 'currency', 'person_in_charge', 'disqualified_reason', 'created_at', 'converted_at']);
+        CsvRow::write($out, [
+            'id', 'title', 'group', 'tax_id', 'website', 'email', 'phone', 'industry', 'address',
+            'customer', 'customer_phone', 'customer_email', 'status', 'score', 'source', 'value', 'currency',
+            'person_in_charge', 'disqualified_reason', 'created_at', 'converted_at',
+        ]);
 
         $currency = $user->tenant?->currency();
 
@@ -148,12 +153,14 @@ class CrmExportController extends Controller
             ->when($data['ids'] ?? null, fn (Builder $q, array $ids) => $q->whereIn('crm_leads.id', $ids))
             ->when($data['lead_status'] ?? null, fn (Builder $q, array $status) => $q->whereIn('status', $status))
             ->when($data['owner'] ?? null, fn (Builder $q, string $owner) => self::owner($q, 'owner_user_id', $owner, $user))
-            ->with(['customer:id,name,phone,email', 'owner:id,name'])
+            ->when($data['lead_group'] ?? null, fn (Builder $q, string $group) => $group === 'none' ? $q->whereNull('group_id') : $q->where('group_id', (int) $group))
+            ->with(['customer:id,name,phone,email', 'owner:id,name', 'group:id,name'])
             ->orderBy('id')
             ->chunk(300, function ($leads) use ($out, $timezone, $currency) {
                 foreach ($leads as $lead) {
                     CsvRow::write($out, [
-                        $lead->id, $lead->title, $lead->customer?->name, $lead->customer?->phone, $lead->customer?->email,
+                        $lead->id, $lead->title, $lead->group?->name, $lead->tax_id, $lead->website, $lead->email, $lead->phone, $lead->industry, $lead->address,
+                        $lead->customer?->name, $lead->customer?->phone, $lead->customer?->email,
                         $lead->status?->value, $lead->score, $lead->source, self::major($lead->value_cents, $currency), $lead->value_cents === null ? null : $currency,
                         $lead->owner?->name, $lead->disqualified_reason,
                         self::time($lead->created_at, $timezone), self::time($lead->converted_at, $timezone),

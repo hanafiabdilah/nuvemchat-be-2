@@ -3,7 +3,6 @@
 namespace App\Services\Crm;
 
 use App\Enums\Crm\CustomerStatus;
-use App\Models\Company;
 use App\Models\Connection;
 use App\Models\Customer;
 use App\Models\Tag;
@@ -52,7 +51,7 @@ final class CustomerImport
 {
     public const MAX_ROWS = 2000;
 
-    public const FIELDS = ['name', 'phone', 'email', 'company', 'job_title', 'status', 'source', 'owner', 'tags'];
+    public const FIELDS = ['name', 'phone', 'email', 'job_title', 'status', 'source', 'owner', 'tags'];
 
     public const ON_MATCH = ['fill', 'overwrite', 'skip'];
 
@@ -62,7 +61,6 @@ final class CustomerImport
     private const HEADER_WORDS = [
         'phone' => ['hp', 'telepon', 'telp', 'phone', 'whatsapp', 'wa', 'nomor', 'no', 'mobile', 'ponsel', 'telefone', 'celular', 'fone', 'numero', 'zap'],
         'email' => ['email', 'mail', 'surel', 'e-mail'],
-        'company' => ['perusahaan', 'company', 'organisasi', 'organization', 'kantor', 'instansi', 'empresa', 'organizacao'],
         'job_title' => ['jabatan', 'title', 'posisi', 'position', 'job', 'role', 'cargo', 'funcao'],
         'status' => ['status', 'situacao'],
         'source' => ['sumber', 'source', 'asal', 'channel', 'origem', 'fonte', 'canal'],
@@ -207,7 +205,6 @@ final class CustomerImport
 
         $definitions = CustomFields::definitions($actor->tenant_id, 'customer')->keyBy('key');
         $context = [
-            'companies' => Company::query()->where('tenant_id', $actor->tenant_id)->get(['id', 'name'])->keyBy(fn ($c) => mb_strtolower($c->name)),
             // An owner column naming someone who left imports with no owner.
             'users' => User::query()->active()->where('tenant_id', $actor->tenant_id)->get(['id', 'name', 'email']),
             'tags' => Tag::query()->where('tenant_id', $actor->tenant_id)->get(['id', 'name'])->keyBy(fn ($t) => mb_strtolower($t->name)),
@@ -286,10 +283,6 @@ final class CustomerImport
             } else {
                 $notes[] = __('crm.import.unknown_status', ['value' => $row['status']]);
             }
-        }
-
-        if (filled($row['company'] ?? null)) {
-            $fields['company_id'] = $this->company($actor, trim((string) $row['company']), $context);
         }
 
         if (filled($row['owner'] ?? null)) {
@@ -428,17 +421,6 @@ final class CustomerImport
             ->orderBy('id');
 
         return (clone $matches)->visibleTo($actor)->first() ?? $matches->first();
-    }
-
-    private function company(User $actor, string $name, array &$context): int
-    {
-        $key = mb_strtolower($name);
-
-        if (! isset($context['companies'][$key])) {
-            $context['companies'][$key] = Company::create(['tenant_id' => $actor->tenant_id, 'name' => Str::limit($name, 255, '')]);
-        }
-
-        return $context['companies'][$key]->id;
     }
 
     private function owner(string $value, array $context): ?int

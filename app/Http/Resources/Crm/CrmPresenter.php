@@ -8,6 +8,7 @@ use App\Models\CrmPipelineStage;
 use App\Models\CrmTask;
 use App\Models\Deal;
 use App\Models\Lead;
+use App\Models\LeadGroup;
 use App\Models\User;
 
 /**
@@ -37,6 +38,14 @@ class CrmPresenter
             'score_updated_at' => $lead->score_updated_at?->toIso8601String(),
             'source' => $lead->source,
             'value_cents' => $lead->value_cents,
+            'group' => $lead->relationLoaded('group') && $lead->group ? ['id' => $lead->group->id, 'name' => $lead->group->name] : null,
+            'tax_id' => $lead->tax_id,
+            'website' => $lead->website,
+            'email' => $lead->email,
+            'phone' => $lead->phone,
+            'address' => $lead->address,
+            'industry' => $lead->industry,
+            'custom_fields' => (object) ($lead->custom_fields ?? []),
             'customer' => $lead->relationLoaded('customer') && $lead->customer
                 ? ['id' => $lead->customer->id, 'name' => $lead->customer->name, 'status' => $lead->customer->status?->value]
                 : null,
@@ -47,6 +56,27 @@ class CrmPresenter
             'converted_at' => $lead->converted_at?->toIso8601String(),
             'created_at' => $lead->created_at?->toIso8601String(),
             'updated_at' => $lead->updated_at?->toIso8601String(),
+        ];
+    }
+
+    /**
+     * A group of leads. `leads_count` and `open_value_cents` are read when the
+     * query loaded them (withCount / withSum).
+     *
+     * @return array<string, mixed>
+     */
+    public static function leadGroup(LeadGroup $group): array
+    {
+        return [
+            'id' => $group->id,
+            'name' => $group->name,
+            'description' => $group->description,
+            'owner' => self::person($group->relationLoaded('owner') ? $group->owner : null),
+            'leads_count' => (int) ($group->leads_count ?? 0),
+            'open_leads_count' => (int) ($group->open_leads_count ?? 0),
+            'open_value_cents' => (int) ($group->open_value_cents ?? 0),
+            'created_at' => $group->created_at?->toIso8601String(),
+            'updated_at' => $group->updated_at?->toIso8601String(),
         ];
     }
 

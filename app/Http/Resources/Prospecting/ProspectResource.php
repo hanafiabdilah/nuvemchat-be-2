@@ -42,6 +42,7 @@ class ProspectResource extends JsonResource
             'crawl_error' => $this->crawl_error,
             'crawl_pages' => $this->crawl_pages ?? [],
             'company_id' => $this->company_id,
+            'lead_id' => $this->lead_id,
             'customer_id' => $this->customer_id,
             'imported_at' => $this->imported_at?->toIso8601String(),
         ];

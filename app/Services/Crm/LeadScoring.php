@@ -30,7 +30,7 @@ final class LeadScoring
     public const CRITERIA = [
         'has_email' => 'none',
         'has_phone' => 'none',
-        'has_company' => 'none',
+        'in_group' => 'none',
         'source_is' => 'strings',
         'value_at_least' => 'money',
         'customer_status' => 'customer_statuses',
@@ -174,9 +174,10 @@ final class LeadScoring
             $value = $rule['value'] ?? null;
 
             $matched = match ($rule['criterion']) {
-                'has_email' => filled($customer?->email),
-                'has_phone' => filled($customer?->phone),
-                'has_company' => $customer?->company_id !== null,
+                // The business's own details count as much as the person's.
+                'has_email' => filled($lead->email) || filled($customer?->email),
+                'has_phone' => filled($lead->phone) || filled($customer?->phone),
+                'in_group' => $lead->group_id !== null,
                 'source_is' => in_array((string) $lead->source, $value, true),
                 'value_at_least' => (int) $lead->value_cents >= (int) $value,
                 'customer_status' => in_array($customer?->status?->value, $value, true),

@@ -50,6 +50,7 @@ class Prospect extends Model
         'crawled_at',
         'company_id',
         'customer_id',
+        'lead_id',
         'imported_at',
     ];
 
@@ -86,5 +87,10 @@ class Prospect extends Model
     public function customer(): BelongsTo
     {
         return $this->belongsTo(Customer::class);
+    }
+
+    public function lead(): BelongsTo
+    {
+        return $this->belongsTo(Lead::class);
     }
 }

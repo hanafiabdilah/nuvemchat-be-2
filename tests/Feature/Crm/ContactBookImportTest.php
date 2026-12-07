@@ -118,7 +118,9 @@ test('a phone address book (.vcf) is read into the import table', function () {
         ->and($preview['total_rows'])->toBe(7)
         // In the reader's language (this workspace is Brazilian), and still guessed.
         ->and($preview['headers'])->toBe(['Nome', 'Telefone', 'Outros telefones', 'E-mail', 'Empresa', 'Cargo', 'Aniversário', 'Observações'])
-        ->and($preview['mapping'])->toMatchArray(['name' => 0, 'phone' => 1, 'email' => 3, 'company' => 4, 'job_title' => 5]);
+        ->and($preview['mapping'])->toMatchArray(['name' => 0, 'phone' => 1, 'email' => 3, 'job_title' => 5])
+        // Companies are not a CRM record any more: the column is read, not mapped.
+        ->and($preview['mapping'])->not->toHaveKey('company');
 
     $rows = collect($preview['rows'])->keyBy(0);
 
@@ -162,7 +164,7 @@ test('numbers without an area code take the one chosen, or are left out', functi
     expect($carla->source)->toBe('import')
         ->and($carla->email)->toBe('carla@example.com')
         ->and($carla->job_title)->toBe('Diretora')
-        ->and($carla->company?->name)->toBe('Mendes & Filhos');
+        ->and($carla->company_id)->toBeNull();
 
     // The same file again: everyone is recognised by phone or e-mail.
     $again = $this->actingAs($user)->post('/api/customers/import/preview', ['file' => $file()])->json();
@@ -209,7 +211,7 @@ test('Google Contacts CSV is read by its paired columns, not guessed', function 
     expect($preview['format'])->toBe('google')
         ->and($preview['ignored'])->toBe(1)
         ->and($preview['rows'][0])->toBe(['Dewi Lestari', '+62 812-3456-7890', '021 555 1234, 021 555 9999', 'dewi@example.com', 'PT Maju', 'Manager'])
-        ->and($preview['mapping'])->toMatchArray(['name' => 0, 'phone' => 1, 'email' => 3, 'company' => 4, 'job_title' => 5, 'tags' => null]);
+        ->and($preview['mapping'])->toMatchArray(['name' => 0, 'phone' => 1, 'email' => 3, 'job_title' => 5, 'tags' => null]);
 });
 
 test('Outlook CSV from the same export keeps the title out of the job title', function () {

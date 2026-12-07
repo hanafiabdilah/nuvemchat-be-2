@@ -51,6 +51,11 @@ return [
         'not_convertible' => 'Only an open lead can be converted into a deal.',
     ],
 
+    'lead_groups' => [
+        'not_found' => 'Group not found.',
+        'deleted' => 'Group deleted. Its leads are now without a group.',
+    ],
+
     'deals' => [
         'not_found' => 'Deal not found.',
         'deleted' => 'Deal deleted.',
