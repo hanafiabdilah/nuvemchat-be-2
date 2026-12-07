@@ -10,6 +10,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\Billing\PlanResource;
 use App\Models\Market;
 use App\Models\Plan;
+use App\Services\Billing\PlanEntitlementSync;
 use App\Services\Market\MarketBillingMethods;
 use App\Services\Market\MarketResolver;
 use Illuminate\Http\Request;
@@ -104,12 +105,17 @@ class AdminPlanController extends Controller
         return (new PlanResource($plan->load('marketPrices')))->response()->setStatusCode(201);
     }
 
-    public function update(Request $request, Plan $plan)
+    public function update(Request $request, Plan $plan, PlanEntitlementSync $sync)
     {
         $validated = $this->validatePlan($request, $plan);
         $prices = $this->pricesFrom($validated);
 
         $plan->update($validated);
+
+        // What the plan includes follows the plan: customers already on it
+        // get the new features and limits now, not only the next buyer. The
+        // price does not — see PlanEntitlementSync.
+        $synced = $plan->wasChanged(['quotas', 'features']) ? $sync->sync($plan) : 0;
 
         // Only when the editor sent a list. A client that does not know about
         // per-country prices must not be able to take a plan off sale
@@ -119,7 +125,8 @@ class AdminPlanController extends Controller
             $plan->syncPrimaryCycle();
         }
 
-        return new PlanResource($plan->fresh()->load('marketPrices'));
+        return (new PlanResource($plan->fresh()->load('marketPrices')))
+            ->additional(['meta' => ['subscriptions_updated' => $synced]]);
     }
 
     public function destroy(Plan $plan)
