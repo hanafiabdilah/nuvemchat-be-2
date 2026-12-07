@@ -1503,10 +1503,8 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
             Route::get('/numbers/test', [AdminNumbersController::class, 'test']);
             Route::get('/numbers/webhook', [AdminNumbersController::class, 'webhook']);
             Route::post('/numbers/webhook', [AdminNumbersController::class, 'registerWebhook']);
-            // Prospecting: proves the CNPJá key, and how much of its monthly
-            // quota this period's searches have spent.
+            // Prospecting: proves the CNPJá key works.
             Route::get('/prospecting/test', [AdminProspectingController::class, 'test']);
-            Route::get('/prospecting/usage', [AdminProspectingController::class, 'usage']);
 
             // WhatsApp message logs + issued OTPs (monitoring).
             Route::get('/whatsapp-logs', [AdminWhatsappLogController::class, 'index']);
@@ -1526,6 +1524,12 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
         // tokens and provider cost since the AI Hub shipped.
         Route::get('/ai-usage', [AdminAiUsageController::class, 'index'])
             ->middleware('permission:bo.ai-usage.view');
+
+        // How much of the CNPJá quota this period's prospecting searches spent
+        // (dashboard tab). Read-only: the quota and renewal day it measures
+        // against are settings, edited in Integrations (bo.settings.manage).
+        Route::get('/prospecting/usage', [AdminProspectingController::class, 'usage'])
+            ->middleware('permission:bo.prospecting.view');
 
         // Providers and models, for every admin form that names one. Readable
         // by any of the three permissions whose screens need it — this is a

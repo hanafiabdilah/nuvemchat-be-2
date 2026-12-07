@@ -94,9 +94,10 @@ test('the usage adds up this period\'s billed queries, oldest searches by their 
         ->and($usage['tenants'][1])->toMatchArray(['tenant_id' => $b->tenant_id, 'searches' => 2, 'queries' => 100]);
 });
 
-test('the Back Office reads the usage and edits the quota and renewal day', function () {
+test('Integrations sets the quota and renewal day, the dashboard reads the usage', function () {
     $this->travelTo(CarbonImmutable::parse('2026-12-07 12:00', 'America/Sao_Paulo'));
     $admin = cnpjaUsageAdmin(['bo.settings.manage']);
+    $viewer = cnpjaUsageAdmin(['bo.prospecting.view']);
     $user = CrmFixtures::user([]);
     cnpjaUsageSearch($user->tenant_id, $user->id, '2026-12-06 09:00', ['cnpj_queries' => 220]);
     // Before the 5th: last period once the renewal day moves.
@@ -110,7 +111,7 @@ test('the Back Office reads the usage and edits the quota and renewal day', func
         ->assertJsonPath('data.prospecting.cnpja_monthly_quota', 60000)
         ->assertJsonPath('data.prospecting.cnpja_renewal_day', 5);
 
-    $this->actingAs($admin, 'sanctum')->getJson('/api/admin/prospecting/usage')
+    $this->actingAs($viewer, 'sanctum')->getJson('/api/admin/prospecting/usage')
         ->assertOk()
         ->assertJsonPath('data.quota', 60000)
         ->assertJsonPath('data.used', 220)
@@ -120,8 +121,12 @@ test('the Back Office reads the usage and edits the quota and renewal day', func
         'prospecting' => ['cnpja_renewal_day' => 31],
     ])->assertStatus(422);
 
-    $this->actingAs(cnpjaUsageAdmin(['bo.health.view']), 'sanctum')
-        ->getJson('/api/admin/prospecting/usage')->assertForbidden();
+    // Two different jobs: setting the plan's numbers is not reading the usage,
+    // and reading the usage does not hand out the settings page.
+    $this->actingAs($admin, 'sanctum')->getJson('/api/admin/prospecting/usage')->assertForbidden();
+    $this->actingAs($viewer, 'sanctum')->putJson('/api/admin/settings', [
+        'prospecting' => ['cnpja_renewal_day' => 3],
+    ])->assertForbidden();
 });
 
 test('the Health page warns before the quota runs out, and is quiet when prospecting is off', function () {

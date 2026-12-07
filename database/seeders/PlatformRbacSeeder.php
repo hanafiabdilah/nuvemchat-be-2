@@ -64,6 +64,8 @@ class PlatformRbacSeeder extends Seeder
         // but kept separate so a NOC screen can be handed out without the
         // per-customer volume reporting alongside it.
         'bo.live.view',
+        // The CNPJá quota the prospecting searches spend (dashboard tab).
+        'bo.prospecting.view',
         // Virtual numbers rented from API Way, across every workspace. An
         // operations view of one shared upstream account: a single cap and a
         // single monthly bill, so it belongs beside health and storage rather
