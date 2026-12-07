@@ -152,3 +152,37 @@ test('companies with customers become groups: the leads of their people join the
         ->and($field->fresh()->entity)->toBe('lead')
         ->and($user->tenant->fresh()->crm_lead_scoring['rules'][0]['criterion'])->toBe('in_group');
 });
+
+test('prospects captured before leads carried the business become New leads, and their one-business group goes', function () {
+    $user = groupLeadUser();
+    $company = Company::create(['tenant_id' => $user->tenant_id, 'name' => 'Zanata Imóveis', 'website' => 'https://zanata.com.br', 'phone' => '5554999990000', 'industry' => 'Imobiliária']);
+    $customer = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Zanata Imóveis', 'status' => 'prospect', 'company_id' => $company->id, 'owner_user_id' => $user->id]);
+    $search = App\Models\ProspectSearch::create([
+        'tenant_id' => $user->tenant_id, 'user_id' => $user->id, 'query' => 'x', 'municipality_id' => 4314100,
+        'municipality_name' => 'Passo Fundo', 'uf' => 'RS', 'max_results' => 50, 'status' => App\Enums\Prospecting\SearchStatus::Completed,
+    ]);
+    $prospect = App\Models\Prospect::create(['tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'name' => 'Zanata Imóveis', 'sources' => ['cnpj'],
+        'cnpj' => '11222333000181', 'status' => App\Enums\Prospecting\ProspectStatus::Imported, 'crawl_status' => App\Enums\Prospecting\CrawlStatus::Done,
+        'company_id' => $company->id, 'customer_id' => $customer->id, 'imported_at' => now()]);
+
+    $groups = require database_path('migrations/2026_12_07_000100_create_crm_lead_groups.php');
+    (fn () => $this->convertCompanies())->call($groups);
+    expect(LeadGroup::where('company_id', $company->id)->exists())->toBeTrue();
+
+    (require database_path('migrations/2026_12_07_000200_capture_leads_for_imported_prospects.php'))->up();
+
+    $lead = Lead::where('customer_id', $customer->id)->sole();
+    expect($lead->status->value)->toBe('new')
+        ->and($lead->title)->toBe('Zanata Imóveis')
+        ->and($lead->tax_id)->toBe('11222333000181')
+        ->and($lead->website)->toBe('https://zanata.com.br')
+        ->and($lead->industry)->toBe('Imobiliária')
+        ->and($lead->source)->toBe('prospecting')
+        ->and($lead->owner_user_id)->toBe($user->id)
+        ->and($prospect->fresh()->lead_id)->toBe($lead->id)
+        ->and(LeadGroup::where('company_id', $company->id)->exists())->toBeFalse();
+
+    // Running it again changes nothing.
+    (require database_path('migrations/2026_12_07_000200_capture_leads_for_imported_prospects.php'))->up();
+    expect(Lead::where('customer_id', $customer->id)->count())->toBe(1);
+});

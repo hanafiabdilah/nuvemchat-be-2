@@ -12,6 +12,6 @@ return [
     'search_deleted' => 'Search deleted.',
     'search_not_found' => 'Search not found.',
     'prospect_not_found' => 'Prospect not found.',
-    'already_imported' => 'This prospect is already in the CRM.',
-    'imported' => '{0} Nothing was imported.|{1} 1 prospect added to the CRM.|[2,*] :count prospects added to the CRM.',
+    'already_imported' => 'This business is already a lead in the CRM.',
+    'imported' => '{0} No lead was captured.|{1} 1 lead captured — it is in Leads, as New.|[2,*] :count leads captured — they are in Leads, as New.',
 ];

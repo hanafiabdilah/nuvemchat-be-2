@@ -12,6 +12,6 @@ return [
     'search_deleted' => 'Busca excluída.',
     'search_not_found' => 'Busca não encontrada.',
     'prospect_not_found' => 'Prospect não encontrado.',
-    'already_imported' => 'Este prospect já está no CRM.',
-    'imported' => '{0} Nada foi importado.|{1} 1 prospect adicionado ao CRM.|[2,*] :count prospects adicionados ao CRM.',
+    'already_imported' => 'Esta empresa já é um lead no CRM.',
+    'imported' => '{0} Nenhum lead foi capturado.|{1} 1 lead capturado — está em Leads, como Novo.|[2,*] :count leads capturados — estão em Leads, como Novo.',
 ];

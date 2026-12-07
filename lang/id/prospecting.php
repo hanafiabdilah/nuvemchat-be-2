@@ -12,6 +12,6 @@ return [
     'search_deleted' => 'Pencarian dihapus.',
     'search_not_found' => 'Pencarian tidak ditemukan.',
     'prospect_not_found' => 'Prospek tidak ditemukan.',
-    'already_imported' => 'Prospek ini sudah ada di CRM.',
-    'imported' => '{0} Tidak ada yang diimpor.|{1} 1 prospek ditambahkan ke CRM.|[2,*] :count prospek ditambahkan ke CRM.',
+    'already_imported' => 'Bisnis ini sudah menjadi lead di CRM.',
+    'imported' => '{0} Tidak ada lead yang ditangkap.|{1} 1 lead ditangkap — ada di Lead, berstatus Baru.|[2,*] :count lead ditangkap — ada di Lead, berstatus Baru.',
 ];
