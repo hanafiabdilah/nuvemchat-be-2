@@ -5,17 +5,18 @@ namespace App\Http\Controllers\Api\Prospecting;
 use App\Enums\Prospecting\CrawlStatus;
 use App\Enums\Prospecting\ProspectStatus;
 use App\Enums\Prospecting\SearchStatus;
+use App\Exceptions\Billing\InsufficientCreditException;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Prospecting\ProspectResource;
 use App\Http\Resources\Prospecting\ProspectSearchResource;
 use App\Models\Prospect;
 use App\Models\ProspectSearch;
-use App\Exceptions\Billing\InsufficientCreditException;
 use App\Services\Prospecting\ProspectImporter;
 use App\Services\Prospecting\ProspectingBilling;
 use App\Services\Prospecting\ProspectingCatalog;
 use App\Services\Prospecting\ProspectingConfig;
 use App\Services\Prospecting\ProspectingService;
+use App\Services\Prospecting\ProspectOwners;
 use App\Services\Prospecting\SearchArea;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -211,7 +212,7 @@ class ProspectingController extends Controller
         return response()->json(['message' => __('prospecting.search_deleted')]);
     }
 
-    public function prospects(Request $request, string $id)
+    public function prospects(Request $request, string $id, ProspectOwners $owners)
     {
         $search = $this->search($request, $id);
         $data = $request->validate([
@@ -228,7 +229,10 @@ class ProspectingController extends Controller
             $query->orderByRaw("case whatsapp_status when 'confirmed' then 0 when 'probable' then 1 else 2 end");
         }
 
-        return ProspectResource::collection($query->orderBy('id')->paginate($data['per_page'] ?? 50));
+        $page = $query->orderBy('id')->paginate($data['per_page'] ?? 50);
+        $owners->attach($search->tenant_id, $page->getCollection());
+
+        return ProspectResource::collection($page);
     }
 
     /**
@@ -291,9 +295,12 @@ class ProspectingController extends Controller
             });
     }
 
-    public function prospect(Request $request, string $id)
+    public function prospect(Request $request, string $id, ProspectOwners $owners)
     {
-        return new ProspectResource($this->prospectFor($request, $id));
+        $prospect = $this->prospectFor($request, $id);
+        $owners->attach($prospect->tenant_id, [$prospect]);
+
+        return new ProspectResource($prospect);
     }
 
     public function import(Request $request, ProspectImporter $importer)

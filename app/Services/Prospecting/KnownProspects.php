@@ -16,9 +16,16 @@ use App\Support\PhoneVariants;
  * Known prospects stay on the list — the person running the search should see
  * "that one is already a customer" rather than wonder where it went — but they
  * are never imported twice and are not counted as new.
+ *
+ * Every record it matches is kept (`known.matches`), not only the first: one
+ * business can be Fábio's lead and a contact on Giseli's number at once, and
+ * ProspectOwners names everyone whose portfolio it is in from that list.
  */
 class KnownProspects
 {
+    /** How many matched records are kept per prospect; past this it is noise, not a portfolio. */
+    private const MAX_MATCHES = 10;
+
     /**
      * @param  iterable<Prospect>  $prospects
      */
@@ -80,22 +87,30 @@ class KnownProspects
             ->get(['id', 'name', 'external_id', 'customer_id']);
 
         foreach ($prospects as $prospect) {
-            $known = $this->match($prospect, $customers, $leads, $contacts);
+            $matches = $this->matches($prospect, $customers, $leads, $contacts);
 
-            if ($known === null && $prospect->status === ProspectStatus::Known) {
+            if ($matches === [] && $prospect->status === ProspectStatus::Known) {
                 continue;
             }
 
-            if ($known !== null) {
-                $prospect->known = $known;
+            if ($matches !== []) {
+                $prospect->known = [
+                    ...$matches[0],
+                    'matches' => array_map(fn (array $m) => ['type' => $m['type'], 'id' => $m['id']], array_slice($matches, 0, self::MAX_MATCHES)),
+                ];
                 $prospect->status = ProspectStatus::Known;
                 $prospect->save();
             }
         }
     }
 
-    /** @return array<string, mixed>|null */
-    private function match(Prospect $prospect, $customers, $leads, $contacts): ?array
+    /**
+     * Every record the prospect matches, strongest evidence first (CNPJ, then
+     * domain, then phone), each record once.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function matches(Prospect $prospect, $customers, $leads, $contacts): array
     {
         $variants = [];
         foreach ($this->numbersOf($prospect) as $number) {
@@ -104,39 +119,50 @@ class KnownProspects
             }
         }
 
+        $found = [];
+        $add = function (string $type, int $id, ?string $name, string $reason, string $value) use (&$found) {
+            $found[$type.':'.$id] ??= ['type' => $type, 'id' => $id, 'name' => $name, 'reason' => $reason, 'value' => $value];
+        };
+
         $cnpj = preg_replace('/\D/', '', (string) ($prospect->cnpj ?? $prospect->website_cnpj));
 
-        if ($cnpj !== '' && ($lead = $leads->first(fn (Lead $l) => $l->tax_id !== null && preg_replace('/\D/', '', $l->tax_id) === $cnpj))) {
-            return ['type' => 'lead', 'id' => $lead->id, 'name' => $lead->title, 'reason' => 'cnpj', 'value' => $cnpj];
+        if ($cnpj !== '') {
+            foreach ($leads as $lead) {
+                if ($lead->tax_id !== null && preg_replace('/\D/', '', $lead->tax_id) === $cnpj) {
+                    $add('lead', $lead->id, $lead->title, 'cnpj', $cnpj);
+                }
+            }
         }
 
         foreach ($this->domainsOf($prospect) as $domain) {
-            if ($lead = $leads->first(fn (Lead $l) => $l->domain !== null && $l->domain === $domain)) {
-                return ['type' => 'lead', 'id' => $lead->id, 'name' => $lead->title, 'reason' => 'domain', 'value' => $domain];
+            foreach ($leads as $lead) {
+                if ($lead->domain !== null && $lead->domain === $domain) {
+                    $add('lead', $lead->id, $lead->title, 'domain', $domain);
+                }
             }
         }
 
         foreach ($customers as $customer) {
             if (isset($variants[$customer->phone])) {
-                return ['type' => 'customer', 'id' => $customer->id, 'name' => $customer->name, 'reason' => 'phone', 'value' => $variants[$customer->phone]];
+                $add('customer', $customer->id, $customer->name, 'phone', $variants[$customer->phone]);
             }
         }
 
         foreach ($leads as $lead) {
             if ($lead->phone !== null && isset($variants[$lead->phone])) {
-                return ['type' => 'lead', 'id' => $lead->id, 'name' => $lead->title, 'reason' => 'phone', 'value' => $variants[$lead->phone]];
+                $add('lead', $lead->id, $lead->title, 'phone', $variants[$lead->phone]);
             }
         }
 
         foreach ($contacts as $contact) {
             if (isset($variants[$contact->external_id])) {
-                return $contact->customer_id
-                    ? ['type' => 'customer', 'id' => $contact->customer_id, 'name' => $contact->name, 'reason' => 'phone', 'value' => $variants[$contact->external_id]]
-                    : ['type' => 'contact', 'id' => $contact->id, 'name' => $contact->name, 'reason' => 'phone', 'value' => $variants[$contact->external_id]];
+                $contact->customer_id
+                    ? $add('customer', $contact->customer_id, $contact->name, 'phone', $variants[$contact->external_id])
+                    : $add('contact', $contact->id, $contact->name, 'phone', $variants[$contact->external_id]);
             }
         }
 
-        return null;
+        return array_values($found);
     }
 
     /** @return list<string> */

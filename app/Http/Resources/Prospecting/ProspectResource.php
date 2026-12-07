@@ -37,6 +37,8 @@ class ProspectResource extends JsonResource
             'whatsapp_status' => $this->whatsapp_status->value,
             'whatsapp_scope' => $this->whatsapp_scope,
             'known' => $this->known,
+            // Whose portfolio it is already in (ProspectOwners); null when nobody's or not read.
+            'portfolio' => $this->relationLoaded('portfolio') ? $this->getRelation('portfolio') : null,
             'status' => $this->status->value,
             'crawl_status' => $this->crawl_status->value,
             'crawl_error' => $this->crawl_error,

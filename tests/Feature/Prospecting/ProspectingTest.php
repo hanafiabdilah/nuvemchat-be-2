@@ -395,6 +395,77 @@ test('prospects the workspace already knows are marked, and importing skips them
     expect($again->fresh()->known)->toMatchArray(['type' => 'lead', 'id' => $lead->id, 'reason' => 'cnpj']);
 });
 
+test('a known prospect names everyone whose portfolio it is in', function () {
+    $user = prospectingUser(['leads.view', 'leads.manage']);
+    $fabio = CrmFixtures::user(['leads.view'], $user->tenant, 'Fábio');
+    $giseli = CrmFixtures::user(['leads.view'], $user->tenant, 'Giseli');
+    $other = CrmFixtures::user(['leads.view'], null, 'Estranho');
+
+    // Fábio owns the lead with this CNPJ; Giseli talked to its number on "Comercial".
+    $leadCustomer = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Ferragem Sul', 'status' => 'prospect']);
+    $lead = Lead::create(['tenant_id' => $user->tenant_id, 'customer_id' => $leadCustomer->id, 'title' => 'Ferragem Sul', 'tax_id' => '11.222.333/0001-81', 'owner_user_id' => $fabio->id, 'source' => 'manual']);
+    $connection = CrmFixtures::connection($giseli, name: 'Comercial');
+    $contact = CrmFixtures::contact($connection, '5554977776666', 'Ferragem');
+    CrmFixtures::conversation($contact, $connection, ['user_id' => $giseli->id]);
+    // Another workspace's records never show.
+    $otherCustomer = Customer::create(['tenant_id' => $other->tenant_id, 'name' => 'Outra', 'status' => 'prospect']);
+    Lead::create(['tenant_id' => $other->tenant_id, 'customer_id' => $otherCustomer->id, 'title' => 'Outra', 'tax_id' => '11222333000181', 'owner_user_id' => $other->id, 'source' => 'manual']);
+
+    $search = ProspectSearch::create([
+        'tenant_id' => $user->tenant_id, 'user_id' => $user->id, 'query' => 'x', 'municipality_id' => PASSO_FUNDO,
+        'municipality_name' => 'Passo Fundo', 'uf' => 'RS', 'max_results' => 50, 'status' => SearchStatus::Completed,
+    ]);
+    $prospect = Prospect::create(['tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'name' => 'Ferragem Sul', 'sources' => ['cnpj'],
+        'cnpj' => '11222333000181', 'cnpj_root' => '11222333',
+        'phones' => [['number' => '5554977776666', 'kind' => 'mobile', 'sources' => ['cnpj']]],
+        'status' => ProspectStatus::New, 'crawl_status' => CrawlStatus::Skipped]);
+    $fresh = Prospect::create(['tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'name' => 'Nova', 'sources' => ['overture'],
+        'status' => ProspectStatus::New, 'crawl_status' => CrawlStatus::Skipped]);
+
+    app(App\Services\Prospecting\KnownProspects::class)->mark($user->tenant_id, [$prospect, $fresh]);
+
+    // The first match is still the strongest one; every record is kept.
+    expect($prospect->fresh()->known)->toMatchArray(['type' => 'lead', 'id' => $lead->id, 'reason' => 'cnpj'])
+        ->and($prospect->fresh()->known['matches'])->toBe([['type' => 'lead', 'id' => $lead->id], ['type' => 'customer', 'id' => $contact->customer_id]]);
+
+    $response = $this->actingAs($user)->getJson("/api/prospecting/searches/{$search->id}/prospects")->assertOk();
+    $rows = collect($response->json('data'))->keyBy('name');
+
+    expect($rows['Ferragem Sul']['portfolio'])->toBe([
+        'users' => [
+            ['id' => $fabio->id, 'name' => 'Fábio', 'role' => 'owner'],
+            ['id' => $giseli->id, 'name' => 'Giseli', 'role' => 'attendant'],
+        ],
+        'connections' => [['id' => $connection->id, 'name' => 'Comercial']],
+    ])->and($rows['Nova']['portfolio'])->toBeNull();
+
+    $this->actingAs($user)->getJson("/api/prospecting/prospects/{$prospect->id}")
+        ->assertOk()
+        ->assertJsonPath('data.portfolio.users.0.name', 'Fábio');
+
+    // Read when served: the lead changing hands changes the label.
+    $lead->update(['owner_user_id' => $giseli->id]);
+    $this->actingAs($user)->getJson("/api/prospecting/prospects/{$prospect->id}")
+        ->assertJsonPath('data.portfolio.users', [['id' => $giseli->id, 'name' => 'Giseli', 'role' => 'owner']]);
+});
+
+test('prospects marked before every match was kept still name their owner', function () {
+    $user = prospectingUser();
+    $fabio = CrmFixtures::user(['leads.view'], $user->tenant, 'Fábio');
+    $customer = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Cliente', 'status' => 'customer', 'owner_user_id' => $fabio->id]);
+    $search = ProspectSearch::create([
+        'tenant_id' => $user->tenant_id, 'user_id' => $user->id, 'query' => 'x', 'municipality_id' => PASSO_FUNDO,
+        'municipality_name' => 'Passo Fundo', 'uf' => 'RS', 'max_results' => 50, 'status' => SearchStatus::Completed,
+    ]);
+    $prospect = Prospect::create(['tenant_id' => $user->tenant_id, 'prospect_search_id' => $search->id, 'name' => 'Antiga', 'sources' => ['overture'],
+        'known' => ['type' => 'customer', 'id' => $customer->id, 'name' => 'Cliente', 'reason' => 'phone', 'value' => '5554988887777'],
+        'status' => ProspectStatus::Known, 'crawl_status' => CrawlStatus::Skipped]);
+
+    $this->actingAs($user)->getJson("/api/prospecting/prospects/{$prospect->id}")
+        ->assertOk()
+        ->assertJsonPath('data.portfolio', ['users' => [['id' => $fabio->id, 'name' => 'Fábio', 'role' => 'owner']], 'connections' => []]);
+});
+
 test('searches are the workspace\'s own, need a city and something to search, and stop when switched off', function () {
     $user = prospectingUser();
     $stranger = prospectingUser();
