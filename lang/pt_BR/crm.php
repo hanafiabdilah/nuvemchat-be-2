@@ -41,6 +41,7 @@ return [
         'key_taken' => 'Já existe um campo com esta chave.',
         'too_many' => 'Um workspace pode ter no máximo :max campos aqui.',
         'options_required' => 'Um campo de escolha precisa de pelo menos uma opção.',
+        'type_fixed' => 'Um campo de texto só pode virar telefone ou e-mail; os outros tipos não mudam depois de criados.',
         'deleted' => 'Campo excluído. Os valores já preenchidos foram mantidos.',
     ],
 

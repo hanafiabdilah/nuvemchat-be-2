@@ -21,7 +21,7 @@ use Illuminate\Support\Str;
 final class ImportValue
 {
     /** Kinds tried when guessing, in order: the narrowest first. */
-    private const GUESS_ORDER = [CustomFieldType::Boolean, CustomFieldType::Date, CustomFieldType::Number, CustomFieldType::Url];
+    private const GUESS_ORDER = [CustomFieldType::Boolean, CustomFieldType::Date, CustomFieldType::Number, CustomFieldType::Url, CustomFieldType::Email];
 
     /** A column becomes a choice when it repeats a few short values. */
     private const MAX_CHOICES = 12;

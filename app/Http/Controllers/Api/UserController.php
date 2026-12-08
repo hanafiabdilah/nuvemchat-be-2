@@ -18,6 +18,7 @@ use App\Services\User\AvatarStorage;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
+use App\Models\User;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
 use Laravel\Sanctum\PersonalAccessToken;
@@ -217,6 +218,38 @@ class UserController extends Controller
             'message' => 'Photo removed successfully',
             'avatar' => null,
         ]);
+    }
+
+    /**
+     * The columns this person shows on one CRM list (Leads or Contacts), up to
+     * five besides the name. Keys are the dashboard's own ("status",
+     * "cf:size", "customer_cf:birthday"): the server stores them and never
+     * reads them, so a key for a field deleted later is simply not drawn.
+     * An empty list is a real choice (just the name); null goes back to the
+     * list's default.
+     */
+    public function updateListColumns(Request $request)
+    {
+        $user = Auth::user();
+
+        $validated = $request->validate([
+            'list' => ['required', 'string', Rule::in(User::LIST_COLUMN_LISTS)],
+            'columns' => ['present', 'nullable', 'array', 'max:'.User::MAX_LIST_COLUMNS],
+            'columns.*' => ['string', 'max:100', 'regex:/^[a-z0-9_:]+$/', 'distinct'],
+        ]);
+
+        $stored = is_array($user->list_columns) ? $user->list_columns : [];
+
+        if ($validated['columns'] === null) {
+            unset($stored[$validated['list']]);
+        } else {
+            $stored[$validated['list']] = array_values($validated['columns']);
+        }
+
+        $user->list_columns = $stored ?: null;
+        $user->save();
+
+        return response()->json(['list_columns' => $user->listColumnSettings()]);
     }
 
     /**

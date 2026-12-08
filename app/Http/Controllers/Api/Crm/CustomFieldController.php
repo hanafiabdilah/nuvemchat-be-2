@@ -64,19 +64,35 @@ class CustomFieldController extends Controller
         return response()->json(['data' => $this->present($field)], 201);
     }
 
-    /** The label, the choices and the order — never the key or the type, which stored values depend on. */
+    /**
+     * The label, the choices and the order — never the key, which stored
+     * values depend on. The type changes in one direction only: a text field
+     * may become a phone or an e-mail (CustomFieldType::fromText), because a
+     * workspace that kept its WhatsApp numbers in a text field should not
+     * have to recreate it — and lose what was typed — to make them clickable.
+     */
     public function update(Request $request, string $id)
     {
         $field = $this->field($request, $id);
         $data = $this->validated($request, creating: false);
 
+        if (isset($data['type']) && $data['type'] !== $field->type->value
+            && ! ($field->type === CustomFieldType::Text && in_array($data['type'], CustomFieldType::fromText(), true))) {
+            throw ValidationException::withMessages(['type' => __('crm.custom_fields.type_fixed')]);
+        }
+
         $field->update(array_filter([
             'label' => $data['label'] ?? null,
+            'type' => $data['type'] ?? null,
             'position' => $data['position'] ?? null,
             'options' => $field->type === CustomFieldType::Select && array_key_exists('options', $data)
                 ? array_values(array_unique($data['options'] ?? []))
                 : null,
         ], fn ($value) => $value !== null));
+
+        if ($field->wasChanged('type') && $field->type === CustomFieldType::Phone) {
+            CustomFields::canonicalizeStoredPhones($field);
+        }
 
         return response()->json(['data' => $this->present($field->fresh())]);
     }
@@ -93,7 +109,7 @@ class CustomFieldController extends Controller
     {
         $data = $request->validate([
             'entity' => [$creating ? 'required' : 'prohibited', Rule::in(CrmCustomField::ENTITIES)],
-            'type' => [$creating ? 'required' : 'prohibited', Rule::in(CustomFieldType::values())],
+            'type' => [$creating ? 'required' : 'sometimes', Rule::in(CustomFieldType::values())],
             'key' => [$creating ? 'nullable' : 'prohibited', 'string', 'max:64'],
             'label' => [$creating ? 'required' : 'sometimes', 'string', 'max:100'],
             'options' => ['nullable', 'array', 'max:50'],

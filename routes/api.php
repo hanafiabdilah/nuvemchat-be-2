@@ -227,6 +227,7 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
     // profile update so the frontend can persist a click without resending
     // name/email/password.
     Route::put('/user/preferences', [UserController::class, 'updatePreferences']);
+    Route::put('/user/list-columns', [UserController::class, 'updateListColumns']);
     // Settings that belong to the workspace, not to the person reading it.
     // Readable by anyone in it (the zone explains every date they are shown);
     // changing it is gated on billing.manage, the grant that already means

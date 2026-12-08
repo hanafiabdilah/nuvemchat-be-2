@@ -41,6 +41,7 @@ return [
         'key_taken' => 'Field dengan key ini sudah ada.',
         'too_many' => 'Satu workspace maksimal punya :max field di sini.',
         'options_required' => 'Field pilihan butuh minimal satu opsi.',
+        'type_fixed' => 'Field teks hanya bisa diubah menjadi telepon atau e-mail; tipe lain tidak bisa diubah setelah dibuat.',
         'deleted' => 'Field dihapus. Nilai yang sudah diisi tetap disimpan.',
     ],
 

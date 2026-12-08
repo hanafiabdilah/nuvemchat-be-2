@@ -25,6 +25,23 @@ class CrmPresenter
     }
 
     /** @return array<string, mixed> */
+    /**
+     * The person behind a lead. E-mail, phone and fields only when the query
+     * read them (the lead list does, for its columns): a column missing from
+     * a partial select would otherwise read as an empty value.
+     *
+     * @return array<string, mixed>
+     */
+    private static function leadCustomer(\App\Models\Customer $customer): array
+    {
+        $loaded = $customer->getAttributes();
+
+        return ['id' => $customer->id, 'name' => $customer->name, 'status' => $customer->status?->value]
+            + (array_key_exists('email', $loaded) ? ['email' => $customer->email] : [])
+            + (array_key_exists('phone', $loaded) ? ['phone' => $customer->phone] : [])
+            + (array_key_exists('custom_fields', $loaded) ? ['custom_fields' => (object) ($customer->custom_fields ?? [])] : []);
+    }
+
     public static function lead(Lead $lead): array
     {
         return [
@@ -47,7 +64,7 @@ class CrmPresenter
             'industry' => $lead->industry,
             'custom_fields' => (object) ($lead->custom_fields ?? []),
             'customer' => $lead->relationLoaded('customer') && $lead->customer
-                ? ['id' => $lead->customer->id, 'name' => $lead->customer->name, 'status' => $lead->customer->status?->value]
+                ? self::leadCustomer($lead->customer)
                 : null,
             'owner' => self::person($lead->relationLoaded('owner') ? $lead->owner : null),
             'conversation_id' => $lead->conversation_id,

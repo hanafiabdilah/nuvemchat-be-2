@@ -41,6 +41,7 @@ return [
         'key_taken' => 'A field with this key already exists.',
         'too_many' => 'A workspace can have at most :max fields here.',
         'options_required' => 'A choice field needs at least one option.',
+        'type_fixed' => 'A text field can only become a phone or an e-mail; other types never change once created.',
         'deleted' => 'Field deleted. The values already entered are kept.',
     ],
 

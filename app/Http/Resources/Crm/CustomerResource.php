@@ -59,6 +59,8 @@ class CustomerResource extends JsonResource
             ),
             'avatar' => $contacts->first(fn (Contact $contact) => filled($contact->photo_profile))?->photo_profile_url,
             'custom_fields' => (object) ($this->custom_fields ?? []),
+            // The open task that comes next (NextTasks) — only on the list.
+            'next_task' => $this->whenLoaded('nextTask'),
             'last_interaction_at' => $this->last_interaction_at
                 ? \Illuminate\Support\Carbon::parse($this->last_interaction_at)->toIso8601String()
                 : null,

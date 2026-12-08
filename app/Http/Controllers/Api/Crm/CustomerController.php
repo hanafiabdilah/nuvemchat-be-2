@@ -17,6 +17,7 @@ use App\Services\Crm\CustomerFilter;
 use App\Services\Crm\CustomerResolver;
 use App\Services\Crm\CustomerService;
 use App\Services\Crm\CustomFields;
+use App\Services\Crm\NextTasks;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -56,7 +57,13 @@ class CustomerController extends Controller
             default => $query->orderByRaw('last_interaction_at IS NULL')->orderByDesc('last_interaction_at')->orderByDesc('customers.id'),
         };
 
-        return CustomerResource::collection($query->paginate($data['per_page'] ?? 50));
+        $page = $query->paginate($data['per_page'] ?? 50);
+
+        // "Próxima tarefa" for the rows on the page, in one query.
+        $nextTasks = NextTasks::forCustomers($page->getCollection()->pluck('id'));
+        $page->getCollection()->each(fn (Customer $customer) => $customer->setRelation('nextTask', $nextTasks[$customer->id] ?? null));
+
+        return CustomerResource::collection($page);
     }
 
     public function show(Request $request, string $id)

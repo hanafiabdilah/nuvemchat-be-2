@@ -32,6 +32,7 @@ class User extends Authenticatable
         'locale',
         'ui_preferences',
         'notification_preferences',
+        'list_columns',
         'email_signature',
         'email_signature_in_replies',
     ];
@@ -62,6 +63,7 @@ class User extends Authenticatable
             'two_factor_confirmed_at' => 'datetime',
             'ui_preferences' => 'array',
             'notification_preferences' => 'array',
+            'list_columns' => 'array',
             'email_signature_in_replies' => 'boolean',
             'last_seen_at' => 'datetime',
             'offline_since' => 'datetime',
@@ -371,5 +373,29 @@ class User extends Authenticatable
     public function quickMessages()
     {
         return $this->hasMany(QuickMessage::class);
+    }
+
+    /**
+     * The lists whose columns a person may choose, and how many besides the
+     * name column. Five keeps a row readable at the width of a laptop.
+     */
+    public const LIST_COLUMN_LISTS = ['leads', 'contacts'];
+
+    public const MAX_LIST_COLUMNS = 5;
+
+    /**
+     * The columns this person chose, per list; null = never chose, so the
+     * dashboard shows that list's default (the column catalogue lives there,
+     * next to the custom fields it is built from).
+     *
+     * @return array<string, list<string>|null>
+     */
+    public function listColumnSettings(): array
+    {
+        $stored = is_array($this->list_columns) ? $this->list_columns : [];
+
+        return collect(self::LIST_COLUMN_LISTS)
+            ->mapWithKeys(fn (string $list) => [$list => isset($stored[$list]) && is_array($stored[$list]) ? array_values($stored[$list]) : null])
+            ->all();
     }
 }

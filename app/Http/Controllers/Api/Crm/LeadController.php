@@ -9,6 +9,7 @@ use App\Models\CrmActivity;
 use App\Models\CrmTask;
 use App\Models\Lead;
 use App\Services\Crm\CustomFields;
+use App\Services\Crm\NextTasks;
 use App\Services\Crm\LeadService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
@@ -39,7 +40,9 @@ class LeadController extends Controller
 
         $page = Lead::query()
             ->visibleTo($user)
-            ->with(['customer:id,name,status', 'owner:id,name,avatar_path', 'group:id,name'])
+            // The customer's own e-mail, phone and fields come too: the list can
+            // show them as columns next to the lead's.
+            ->with(['customer:id,name,status,email,phone,custom_fields', 'owner:id,name,avatar_path', 'group:id,name'])
             ->when($data['search'] ?? null, function (Builder $q, string $search) {
                 $like = '%'.$search.'%';
                 $q->where(fn (Builder $w) => $w
@@ -64,8 +67,12 @@ class LeadController extends Controller
             ->orderByDesc('id')
             ->paginate($data['per_page'] ?? 50);
 
+        $nextTasks = NextTasks::forLeads(collect($page->items())->pluck('id'));
+
         return response()->json([
-            'data' => collect($page->items())->map(fn (Lead $lead) => CrmPresenter::lead($lead))->values(),
+            'data' => collect($page->items())
+                ->map(fn (Lead $lead) => CrmPresenter::lead($lead) + ['next_task' => $nextTasks[$lead->id] ?? null])
+                ->values(),
             'meta' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'total' => $page->total()],
         ]);
     }
