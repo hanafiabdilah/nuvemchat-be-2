@@ -36,10 +36,14 @@ class WhatsappApiwayChannel implements ContactChannelInterface
         $normalizedPhone = $phoneData['phoneNumber'];
         $lid = $phoneData['lid'] ?? null;
 
-        // Check if contact already exists (unique by tenant_id, external_id, channel)
+        // Check if contact already exists (unique by tenant_id, external_id,
+        // channel) — or under its @lid alias, which is how a contact stored
+        // with the other spelling of a Brazilian mobile is still recognised.
         $existingContact = Contact::where('tenant_id', $connection->tenant_id)
-            ->where('external_id', $normalizedPhone)
             ->where('channel', $connection->channel)
+            ->where(fn ($query) => $query
+                ->where('external_id', $normalizedPhone)
+                ->when($lid, fn ($query) => $query->orWhere('lid', $lid)))
             ->first();
 
         // Already here, but through another connection: the same person, now
@@ -63,6 +67,7 @@ class WhatsappApiwayChannel implements ContactChannelInterface
             'username' => $normalizedPhone,
             'name' => $name,
             'channel' => $connection->channel,
+            'lid' => $lid,
         ]);
 
         Log::info('WhatsApp W-API: Contact created successfully', [
@@ -118,8 +123,13 @@ class WhatsappApiwayChannel implements ContactChannelInterface
                 );
             }
 
-            $result = $response->json();
-            $exists = $result['exists'] ?? false;
+            // The core wraps every answer in `{success, data}`: reading
+            // `exists` off the top level found nothing, and every number —
+            // the connection's own included — was reported as not on
+            // WhatsApp. The flat shape is still read, in case of an older core.
+            $result = (array) $response->json();
+            $payload = is_array($result['data'] ?? null) ? $result['data'] : $result;
+            $exists = (bool) ($payload['exists'] ?? false);
 
             if (!$exists) {
                 throw ValidationException::withMessages([
@@ -127,16 +137,28 @@ class WhatsappApiwayChannel implements ContactChannelInterface
                 ]);
             }
 
+            // The number comes back as a JID: `<phone>@s.whatsapp.net` names
+            // the number WhatsApp actually uses (a Brazilian mobile may lose
+            // its ninth digit there), `<id>@lid` only an alias — then the
+            // number typed is kept and the alias stored beside it, the same
+            // pairing the webhook handler keys contacts by.
+            [$user, $server] = array_pad(explode('@', (string) ($payload['jid'] ?? ''), 2), 2, '');
+            $user = preg_replace('/\D/', '', explode(':', $user)[0]);
+            $typed = preg_replace('/\D/', '', $phoneNumber);
+
+            $normalized = $server === 's.whatsapp.net' && $user !== ''
+                ? $user
+                : (string) ($payload['phoneNumber'] ?? ($typed !== '' ? $typed : $phoneNumber));
+            $lid = $server === 'lid' && $user !== '' ? $user.'@lid' : ($payload['lid'] ?? null);
+
             Log::info('WhatsApp W-API: Phone verified successfully', [
-                'phone_number' => $phoneNumber,
-                'normalized_phone' => $result['phoneNumber'] ?? null,
-                'lid' => $result['lid'] ?? null,
-                'exists' => $exists,
+                'normalized_phone' => $normalized,
+                'lid' => $lid,
             ]);
 
             return [
-                'phoneNumber' => $result['phoneNumber'] ?? $phoneNumber,
-                'lid' => $result['lid'] ?? null,
+                'phoneNumber' => $normalized,
+                'lid' => $lid,
             ];
 
         } catch (ValidationException $e) {

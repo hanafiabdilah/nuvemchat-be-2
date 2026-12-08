@@ -721,3 +721,35 @@ test('existing conversations are linked, and a phone book can be handed to its c
 
     $this->artisan('contacts:link-connections', ['--connection' => $this->lineB->id])->assertFailed();
 });
+
+test('adding an API Way contact reads the core\'s wrapped answer and its JID', function () {
+    $owner = CrmFixtures::user([]);
+    $api = CrmFixtures::connection($owner, Channel::WhatsappApiway, 'API Way');
+    $api->update(['credentials' => ['instance_id' => 'i', 'token' => 't']]);
+
+    // What the core actually answers (probed on production, Dec 2026): the
+    // result sits under `data`, and the number comes back as a JID.
+    Http::fake(['*/v1/contacts/phone-exists*' => Http::sequence()
+        ->push(['success' => true, 'data' => ['exists' => true, 'jid' => '555499938642@s.whatsapp.net']], 200)
+        ->push(['success' => true, 'data' => ['exists' => true, 'jid' => '120363999@lid']], 200)
+        ->push(['success' => true, 'data' => ['exists' => false, 'jid' => '5511900000000@s.whatsapp.net']], 200)]);
+
+    // The ninth digit WhatsApp dropped is the number stored.
+    $this->actingAs($owner)
+        ->postJson('/api/contacts', ['name' => 'Loja', 'phone_number' => '5554999386422', 'connection_id' => $api->id])
+        ->assertSuccessful();
+    expect(App\Models\Contact::where('name', 'Loja')->value('external_id'))->toBe('555499938642');
+
+    // An @lid alias keeps the number typed and stores the alias beside it.
+    $this->actingAs($owner)
+        ->postJson('/api/contacts', ['name' => 'Pet', 'phone_number' => '+55 54 99111-2222', 'connection_id' => $api->id])
+        ->assertSuccessful();
+    $pet = App\Models\Contact::where('name', 'Pet')->first();
+    expect($pet->external_id)->toBe('5554991112222')->and($pet->lid)->toBe('120363999@lid');
+
+    // Only a real "no" is refused.
+    $this->actingAs($owner)
+        ->postJson('/api/contacts', ['name' => 'Nada', 'phone_number' => '5511900000000', 'connection_id' => $api->id])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors('phone_number');
+});
