@@ -11,7 +11,8 @@ use Illuminate\Support\Facades\DB;
  * come from the same few places and keep their headers, but not always the
  * same set or order of columns, so "Tam. calçado goes to Shoe size" carries
  * over to any file that has that column. A choice is only written by an import
- * that ran, never by a preview.
+ * that ran, never by a preview or a review. Customers and leads remember
+ * separately: "Nome" is a customer's name in one and a business in the other.
  */
 final class ImportMemory
 {
@@ -25,12 +26,12 @@ final class ImportMemory
      * @param  list<string>  $headers
      * @return array<int, string> index => field, or IGNORED
      */
-    public static function recall(int $tenantId, array $headers): array
+    public static function recall(int $tenantId, string $entity, array $headers): array
     {
         $byHeader = [];
 
         foreach ($headers as $index => $header) {
-            $key = CustomerImport::headerKey($header);
+            $key = SpreadsheetImport::headerKey($header);
 
             if ($key !== '') {
                 $byHeader[$key][] = $index;
@@ -43,6 +44,7 @@ final class ImportMemory
 
         $remembered = DB::table('crm_import_columns')
             ->where('tenant_id', $tenantId)
+            ->where('entity', $entity)
             ->whereIn('header', array_keys($byHeader))
             ->pluck('field', 'header');
 
@@ -67,7 +69,7 @@ final class ImportMemory
      * @param  list<int>  $ignored  column indexes left out on purpose
      * @param  list<string>  $fields  the fields a column may be remembered for
      */
-    public static function remember(int $tenantId, array $headers, array $mapping, array $ignored, array $fields): void
+    public static function remember(int $tenantId, string $entity, array $headers, array $mapping, array $ignored, array $fields): void
     {
         $choices = [];
 
@@ -88,25 +90,25 @@ final class ImportMemory
         $forget = [];
 
         foreach ($headers as $index => $header) {
-            $key = CustomerImport::headerKey($header);
+            $key = SpreadsheetImport::headerKey($header);
 
             if ($key === '' || isset($write[$key])) {
                 continue;
             }
 
             if (array_key_exists($index, $choices)) {
-                $write[$key] = ['tenant_id' => $tenantId, 'header' => mb_substr($key, 0, 191), 'field' => $choices[$index], 'created_at' => $now, 'updated_at' => $now];
+                $write[$key] = ['tenant_id' => $tenantId, 'entity' => $entity, 'header' => mb_substr($key, 0, 191), 'field' => $choices[$index], 'created_at' => $now, 'updated_at' => $now];
             } else {
                 $forget[] = $key;
             }
         }
 
         if ($write !== []) {
-            DB::table('crm_import_columns')->upsert(array_values($write), ['tenant_id', 'header'], ['field', 'updated_at']);
+            DB::table('crm_import_columns')->upsert(array_values($write), ['tenant_id', 'entity', 'header'], ['field', 'updated_at']);
         }
 
         if ($forget !== []) {
-            DB::table('crm_import_columns')->where('tenant_id', $tenantId)->whereIn('header', $forget)->delete();
+            DB::table('crm_import_columns')->where('tenant_id', $tenantId)->where('entity', $entity)->whereIn('header', $forget)->delete();
         }
     }
 }

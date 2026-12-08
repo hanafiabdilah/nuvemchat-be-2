@@ -151,6 +151,17 @@ return [
         'matched_skipped' => 'Sudah menjadi pelanggan (:name); tidak diubah.',
         'matched_no_access' => 'Sudah ada pelanggan dengan telepon atau e-mail ini, tetapi Anda tidak punya akses ke pelanggan tersebut; baris ini tidak diimpor.',
         'no_area_code' => 'Nomor :value tidak punya kode area (DDD), jadi tidak disimpan. Pilih kode areanya saat impor agar nomor ini ikut.',
+        'lead_empty' => 'File butuh baris judul dan minimal satu lead.',
+        'lead_too_many' => 'File berisi lebih dari :max lead. Pecah menjadi beberapa file.',
+        'lead_name_required' => 'Pilih kolom yang berisi nama lead (usaha atau orangnya).',
+        'lead_name_empty' => 'Nama lead kosong.',
+        'lead_no_access' => 'Sudah ada lead dengan NPWP, situs, telepon, atau e-mail ini, tetapi Anda tidak punya akses ke lead tersebut; baris ini tidak diimpor.',
+        'lead_matched_skipped' => 'Sudah menjadi lead (:name); tidak diubah.',
+        'lead_existing_customer' => 'Lead ini dipasangkan dengan pelanggan yang sudah ada: :name.',
+        'invalid_website' => 'Situs ":value" bukan alamat yang valid dan dilewati.',
+        'invalid_value' => 'Nilai ":value" tidak terbaca sebagai uang dan dilewati.',
+        'new_groups' => 'Grup baru, dibuat saat impor: :names|Grup baru, dibuat saat impor: :names',
+        'repeated' => 'Orang atau usaha yang sama dengan baris :row di file ini.',
         // Nama kolom buku kontak (.vcf atau CSV Google Contacts) yang dibaca sebagai spreadsheet.
         'columns' => [
             'name' => 'Nama',

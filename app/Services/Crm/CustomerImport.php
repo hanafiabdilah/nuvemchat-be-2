@@ -3,30 +3,15 @@
 namespace App\Services\Crm;
 
 use App\Enums\Crm\CustomerStatus;
-use App\Models\Connection;
 use App\Models\Customer;
 use App\Models\Tag;
-use App\Models\Tenant;
 use App\Models\User;
-use App\Services\Catalog\SpreadsheetReader;
-use App\Support\PhoneVariants;
-use Illuminate\Http\UploadedFile;
-use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
-use Illuminate\Validation\ValidationException;
 
 /**
- * Bringing a spreadsheet of customers into the CRM, in two steps like the
- * product import: `preview` reads the file and guesses each column from the
- * header words people use ("Nama", "No HP", "Perusahaan"…), `commit` imports
- * with the mapping the person confirmed.
- *
- * Every workspace's spreadsheets are different, so a column nobody recognises
- * is not simply dropped: the preview describes each column (a few values, and
- * the kind of field it looks like) so the dashboard can ask what to do with
- * it — map it, make a custom field for it, or leave it out — and whatever the
- * person chose is remembered for the next file with that column
- * (ImportMemory).
+ * Customers from a spreadsheet or an address book (SpreadsheetImport has the
+ * steps: preview, review, commit).
  *
  * A row is matched to an existing customer by phone or e-mail — the same two
  * identities the automatic recognition trusts, never the name — and then
@@ -36,7 +21,7 @@ use Illuminate\Validation\ValidationException;
  *
  * An address book — a phone's .vcf, or what Google Contacts exports — is read
  * by ContactBook into the same table first, so it is mapped, matched and
- * reported like any spreadsheet.
+ * reviewed like any spreadsheet.
  *
  * A file can be imported into a connection: everyone on it sees these
  * customers, who have no conversation yet to say so (ContactAccess). It is one
@@ -44,340 +29,215 @@ use Illuminate\Validation\ValidationException;
  * in charge.
  *
  * Tags live on a customer's channel contacts, so they can only be put on
- * customers who already have one; anything that cannot be applied is reported
- * on the row, never silently dropped.
+ * customers who already have one; anything that cannot be applied is noted on
+ * the row, never silently dropped.
  */
-final class CustomerImport
+final class CustomerImport extends SpreadsheetImport
 {
-    public const MAX_ROWS = 2000;
-
     public const FIELDS = ['name', 'phone', 'email', 'job_title', 'status', 'source', 'owner', 'tags'];
-
-    public const ON_MATCH = ['fill', 'overwrite', 'skip'];
-
-    private const CACHE_MINUTES = 30;
-
-    /** Header words, accent-free and lowercase: Portuguese, Indonesian and English. */
-    private const HEADER_WORDS = [
-        'phone' => ['hp', 'telepon', 'telp', 'phone', 'whatsapp', 'wa', 'nomor', 'no', 'mobile', 'ponsel', 'telefone', 'celular', 'fone', 'numero', 'zap'],
-        'email' => ['email', 'mail', 'surel', 'e-mail'],
-        'job_title' => ['jabatan', 'title', 'posisi', 'position', 'job', 'role', 'cargo', 'funcao'],
-        'status' => ['status', 'situacao'],
-        'source' => ['sumber', 'source', 'asal', 'channel', 'origem', 'fonte', 'canal'],
-        'owner' => ['pic', 'owner', 'penanggung', 'sales', 'operator', 'agent', 'responsavel', 'vendedor', 'atendente'],
-        'tags' => ['tag', 'tags', 'label', 'labels', 'kategori', 'etiqueta', 'etiquetas', 'categoria'],
-        'name' => ['nama', 'name', 'pelanggan', 'customer', 'kontak', 'contact', 'nome', 'cliente', 'contato'],
-    ];
 
     public function __construct(private CustomerService $customers) {}
 
-    /**
-     * @return array{token: string, format: string, ignored: int, headers: list<string>, mapping: array<string, int|null>, remembered: list<string>, ignored_columns: list<int>, columns: list<array{type: string, options: list<string>, samples: list<string>}>, custom_fields: list<array{key: string, label: string}>, rows: list<list<string>>, total_rows: int, area_code: array{suggested: string|null, missing: array<int, int>}|null}
-     */
-    public function preview(int $tenantId, UploadedFile $file): array
+    public function entity(): string
     {
-        // An address book (a phone's or Google Contacts' export) becomes the
-        // same table a spreadsheet does; from here on nothing tells them apart.
-        $book = ContactBook::looksLikeVcard((string) file_get_contents($file->getRealPath(), length: 512))
-            ? ContactBook::fromVcard((string) file_get_contents($file->getRealPath()))
-            : null;
+        return 'customer';
+    }
 
-        if ($book === null) {
-            $rows = SpreadsheetReader::read($file->getRealPath(), $file->getClientOriginalExtension());
-            $book = ContactBook::fromExportRows($rows);
-        }
+    public function fields(): array
+    {
+        return self::FIELDS;
+    }
 
-        if ($book !== null) {
-            $rows = $book->table();
-        }
+    protected function requiredField(): string
+    {
+        return 'name';
+    }
 
-        if (count($rows) < 2) {
-            throw ValidationException::withMessages(['file' => __('crm.import.empty')]);
-        }
-
-        if (count($rows) > self::MAX_ROWS + 1) {
-            throw ValidationException::withMessages(['file' => __('crm.import.too_many', ['max' => self::MAX_ROWS])]);
-        }
-
-        $headers = array_map(fn ($cell) => (string) $cell, array_shift($rows));
-        $definitions = CustomFields::definitions($tenantId, 'customer');
-        $remembered = ImportMemory::recall($tenantId, $headers);
-        $mapping = self::guessMapping($headers, $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label])->all(), $remembered);
-        $token = (string) Str::uuid();
-
-        Cache::put($this->cacheKey($tenantId, $token), ['rows' => $rows, 'headers' => $headers], now()->addMinutes(self::CACHE_MINUTES));
-
+    protected function headerWords(): array
+    {
         return [
-            'token' => $token,
-            // "spreadsheet", or the address book it was read from.
-            'format' => $book?->format ?? 'spreadsheet',
-            'ignored' => $book?->ignored ?? 0,
-            'headers' => $headers,
-            'mapping' => $mapping,
-            // Fields mapped as an earlier import did, rather than guessed.
-            'remembered' => array_values(array_filter(
-                array_keys($mapping),
-                fn ($field) => $mapping[$field] !== null && ($remembered[$mapping[$field]] ?? null) === $field,
-            )),
-            // Columns an earlier import left out on purpose.
-            'ignored_columns' => array_keys(array_filter($remembered, fn ($field) => $field === ImportMemory::IGNORED)),
-            'columns' => self::describeColumns($headers, $rows),
-            'custom_fields' => $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label])->values()->all(),
-            'rows' => array_slice($rows, 0, 10),
-            'total_rows' => count($rows),
-            'area_code' => self::areaCodeHint($rows, Tenant::find($tenantId)?->market?->phone_country),
+            'phone' => ['hp', 'telepon', 'telp', 'phone', 'whatsapp', 'wa', 'nomor', 'no', 'mobile', 'ponsel', 'telefone', 'celular', 'fone', 'numero', 'zap'],
+            'email' => ['email', 'mail', 'surel', 'e-mail'],
+            'job_title' => ['jabatan', 'title', 'posisi', 'position', 'job', 'role', 'cargo', 'funcao'],
+            'status' => ['status', 'situacao'],
+            'source' => ['sumber', 'source', 'asal', 'channel', 'origem', 'fonte', 'canal'],
+            'owner' => ['pic', 'owner', 'penanggung', 'sales', 'operator', 'agent', 'responsavel', 'vendedor', 'atendente'],
+            'tags' => ['tag', 'tags', 'label', 'labels', 'kategori', 'etiqueta', 'etiquetas', 'categoria'],
+            'name' => ['nama', 'name', 'pelanggan', 'customer', 'kontak', 'contact', 'nome', 'cliente', 'contato'],
         ];
     }
 
-    /**
-     * For a Brazilian workspace: how many numbers in each column were saved
-     * without an area code, and the area code most of the others have — the
-     * owner's own, nearly always, since a local number is one saved in the
-     * owner's city. Per column because the person may map the phone to another
-     * column than the one guessed. Null when no column has such a number.
-     *
-     * @param  list<list<string>>  $rows
-     * @return array{suggested: string|null, missing: array<int, int>}|null
-     */
-    private static function areaCodeHint(array $rows, ?string $callingCode): ?array
+    protected function begin(User $actor, array $options): array
     {
-        $missing = [];
-        $seen = [];
-
-        foreach ($rows as $row) {
-            foreach ($row as $index => $value) {
-                $value = trim((string) $value);
-
-                // Only what could be a phone: no letters, and not a date
-                // (1990-05-12 has the eight digits of a local number).
-                if ($value === '' || preg_match('/[^\d\s()+\-.]/', $value) || preg_match('/^\d{4}-\d{2}-\d{2}$|^\d{1,2}[.\-]\d{1,2}[.\-]\d{2,4}$/', $value)) {
-                    continue;
-                }
-
-                if (ImportPhone::lacksAreaCode($value, $callingCode)) {
-                    $missing[$index] = ($missing[$index] ?? 0) + 1;
-                } elseif ($area = ImportPhone::areaCode($value, $callingCode)) {
-                    $seen[$index][$area] = ($seen[$index][$area] ?? 0) + 1;
-                }
-            }
-        }
-
-        if ($missing === []) {
-            return null;
-        }
-
-        // The suggestion comes from the columns that also hold the numbers
-        // with no area code, never from a column of something else.
-        $counts = [];
-        foreach (array_keys($missing) as $index) {
-            foreach ($seen[$index] ?? [] as $area => $count) {
-                $counts[$area] = ($counts[$area] ?? 0) + $count;
-            }
-        }
-
-        arsort($counts);
-
-        return ['suggested' => $counts === [] ? null : (string) array_key_first($counts), 'missing' => $missing];
-    }
-
-    /**
-     * @param  array<string, int|null>  $mapping  field (or "custom.{key}") => column index
-     * @param  string|null  $areaCode  put in front of Brazilian numbers saved without one
-     * @param  Connection|null  $connection  the connection the customers go to; the caller checked that `$actor` may open it
-     * @param  list<int>  $ignoredColumns  columns the person chose to leave out, remembered as such
-     * @return array{created: int, updated: int, unchanged: int, skipped: int, rows: list<array{row: int, name: string|null, status: string, message: string|null}>}
-     */
-    public function commit(User $actor, string $token, array $mapping, string $onMatch, ?string $areaCode = null, ?Connection $connection = null, array $ignoredColumns = []): array
-    {
-        $cached = Cache::get($this->cacheKey($actor->tenant_id, $token));
-
-        if (! is_array($cached)) {
-            throw ValidationException::withMessages(['token' => __('crm.import.expired')]);
-        }
-
-        if (($mapping['name'] ?? null) === null) {
-            throw ValidationException::withMessages(['mapping.name' => __('crm.import.name_required')]);
-        }
-
-        if (! in_array($onMatch, self::ON_MATCH, true)) {
-            throw ValidationException::withMessages(['on_match' => __('crm.import.invalid')]);
-        }
-
-        $definitions = CustomFields::definitions($actor->tenant_id, 'customer')->keyBy('key');
-        $context = [
-            // An owner column naming someone who left imports with no owner.
-            'users' => User::query()->active()->where('tenant_id', $actor->tenant_id)->get(['id', 'name', 'email']),
+        return $this->common($actor, $options) + [
             'tags' => Tag::query()->where('tenant_id', $actor->tenant_id)->get(['id', 'name'])->keyBy(fn ($t) => mb_strtolower($t->name)),
-            'calling_code' => $actor->tenant?->market?->phone_country,
-            'area_code' => ImportPhone::valid($areaCode),
-            'connection' => $connection,
         ];
-
-        $report = ['created' => 0, 'updated' => 0, 'unchanged' => 0, 'skipped' => 0, 'rows' => []];
-
-        foreach ($cached['rows'] as $index => $raw) {
-            $line = $index + 2;
-            $row = $this->mapRow($raw, $mapping);
-            // An address book has no row numbers anyone could look up; the
-            // name is what says which contact a note is about.
-            $name = filled($row['name'] ?? null) ? Str::limit(trim((string) $row['name']), 80) : null;
-
-            try {
-                [$status, $notes] = $this->importRow($actor, $row, $onMatch, $definitions, $context);
-                $report[$status]++;
-
-                if ($notes !== [] && count($report['rows']) < 200) {
-                    $report['rows'][] = ['row' => $line, 'name' => $name, 'status' => $status, 'message' => implode(' ', $notes)];
-                }
-            } catch (ValidationException $e) {
-                $report['skipped']++;
-
-                if (count($report['rows']) < 200) {
-                    $report['rows'][] = ['row' => $line, 'name' => $name, 'status' => 'skipped', 'message' => (string) collect($e->errors())->flatten()->first()];
-                }
-            }
-        }
-
-        Cache::forget($this->cacheKey($actor->tenant_id, $token));
-
-        // A preview cached before this was deployed has no headers to remember by.
-        if (isset($cached['headers'])) {
-            ImportMemory::remember(
-                $actor->tenant_id,
-                $cached['headers'],
-                $mapping,
-                array_values(array_map('intval', $ignoredColumns)),
-                [...self::FIELDS, ...$definitions->keys()->map(fn ($key) => 'custom.'.$key)->all()],
-            );
-        }
-
-        return $report;
     }
 
-    /**
-     * @param  array<string, string|null>  $row
-     * @return array{0: string, 1: list<string>} status, notes
-     */
-    private function importRow(User $actor, array $row, string $onMatch, $definitions, array &$context): array
+    protected function prepare(User $actor, array $row, array $run): array
     {
         $notes = [];
         $name = trim((string) ($row['name'] ?? ''));
 
         if ($name === '') {
-            throw ValidationException::withMessages(['name' => __('crm.import.name_empty')]);
+            return ['error' => __('crm.import.name_empty'), 'name' => null, 'notes' => [], 'values' => []];
         }
 
         $fields = ['name' => Str::limit($name, 255, '')];
+        $values = [];
 
-        foreach (['phone', 'email', 'job_title', 'source'] as $field) {
+        foreach (['job_title', 'source'] as $field) {
             if (filled($row[$field] ?? null)) {
                 $fields[$field] = trim((string) $row[$field]);
             }
+        }
+
+        if (filled($row['phone'] ?? null) && ($phone = $this->phone((string) $row['phone'], $run, $notes))) {
+            $fields['phone'] = $values['phone'] = $phone;
+        }
+
+        if (filled($row['email'] ?? null) && ($email = $this->email((string) $row['email'], $run, $notes))) {
+            $fields['email'] = $values['email'] = $email;
         }
 
         if (filled($row['status'] ?? null)) {
             $status = self::status((string) $row['status']);
 
             if ($status) {
-                $fields['status'] = $status;
+                $fields['status'] = $values['status'] = $status;
             } else {
                 $notes[] = __('crm.import.unknown_status', ['value' => $row['status']]);
             }
         }
 
         if (filled($row['owner'] ?? null)) {
-            $owner = $this->owner(trim((string) $row['owner']), $context);
+            $owner = $this->owner((string) $row['owner'], $run);
 
             if ($owner) {
-                $fields['owner_user_id'] = $owner;
+                $fields['owner_user_id'] = $owner->id;
+                $values['owner'] = $owner->name;
             } else {
                 $notes[] = __('crm.import.unknown_owner', ['value' => $row['owner']]);
             }
         }
 
-        $custom = [];
+        $custom = $this->customValues($row, $run, $notes);
 
-        foreach ($definitions as $key => $definition) {
-            $value = $row['custom.'.$key] ?? null;
+        foreach ($custom as $key => $value) {
+            $values['custom.'.$key] = $value;
+        }
 
-            if (filled($value)) {
-                $normalized = CustomFields::normalize($definition, ImportValue::coerce($definition, (string) $value));
+        return [
+            'name' => Str::limit($name, 80),
+            'fields' => $fields,
+            'custom' => $custom,
+            'tags' => filled($row['tags'] ?? null) ? (string) $row['tags'] : null,
+            'notes' => $notes,
+            'values' => $values,
+        ];
+    }
 
-                if ($normalized !== null) {
-                    $custom[$key] = $normalized;
-                } else {
-                    $notes[] = __('crm.import.invalid_field', ['field' => $definition->label]);
-                }
+    protected function claims(array $draft): array
+    {
+        return ['customers' => self::customerKeys($draft['fields']['phone'] ?? null, $draft['fields']['email'] ?? null)];
+    }
+
+    protected function load(User $actor, array $drafts, array &$run): void
+    {
+        self::loadCustomers($actor, array_map(fn ($draft) => [$draft['fields']['phone'] ?? null, $draft['fields']['email'] ?? null], $drafts), $run);
+    }
+
+    /**
+     * The customers with these phones and e-mails, into `$run['index']['customers']`.
+     *
+     * @param  array<int, array{0: string|null, 1: string|null}>  $identities  phone, e-mail
+     * @param  array<string, mixed>  $run
+     */
+    public static function loadCustomers(User $actor, array $identities, array &$run): void
+    {
+        $phones = [];
+        $emails = [];
+
+        foreach ($identities as [$phone, $email]) {
+            foreach (self::phoneKeys([$phone]) as $key) {
+                $phones[substr($key, 2)] = true;
+            }
+
+            if ($email) {
+                $emails[$email] = true;
             }
         }
 
-        // A Brazilian number saved without its area code gets the one chosen
-        // in the preview; with none chosen it is left out, never stored as a
-        // number that belongs to somebody else.
-        if (isset($fields['phone'])) {
-            $phone = ImportPhone::prepare($fields['phone'], $context['calling_code'], $context['area_code']);
+        $run['index']['customers'] ??= [];
 
-            if ($phone === null) {
-                $notes[] = __('crm.import.no_area_code', ['value' => $fields['phone']]);
-                unset($fields['phone']);
-            } else {
-                $fields['phone'] = $phone;
-            }
+        if ($phones === [] && $emails === []) {
+            return;
         }
 
-        // Phone and e-mail checked the way a form would check them — each on
-        // its own, so a bad e-mail does not cost the row its phone.
-        foreach (['phone', 'email'] as $field) {
-            if (! isset($fields[$field])) {
-                continue;
-            }
+        $found = collect();
 
-            try {
-                $fields = [...$fields, ...$this->customers->validate($actor->tenant_id, [$field => $fields[$field]], creating: false)];
-            } catch (ValidationException $e) {
-                $notes[] = (string) collect($e->errors())->flatten()->first();
-                unset($fields[$field]);
-            }
+        foreach (array_chunk(array_keys($phones), 500) as $chunk) {
+            $found = $found->merge(Customer::query()->where('tenant_id', $actor->tenant_id)->whereIn('phone', $chunk)->get());
         }
 
-        $existing = $this->match($actor, $fields['phone'] ?? null, $fields['email'] ?? null);
+        foreach (array_chunk(array_keys($emails), 500) as $chunk) {
+            $found = $found->merge(Customer::query()->where('tenant_id', $actor->tenant_id)->whereIn('email', $chunk)->get());
+        }
+
+        $found = $found->unique('id');
+        $visible = array_flip(Customer::query()->whereIn('customers.id', $found->pluck('id'))->visibleTo($actor)->pluck('customers.id')->all());
+
+        foreach ($found as $customer) {
+            self::indexAdd($run, 'customers', self::customerKeys($customer->phone, $customer->email), [
+                'model' => $customer,
+                'visible' => isset($visible[$customer->id]),
+                'line' => null,
+            ]);
+        }
+    }
+
+    /** @return list<string> */
+    public static function customerKeys(?string $phone, ?string $email): array
+    {
+        return [...self::phoneKeys([$phone]), ...($email ? ['e:'.mb_strtolower($email)] : [])];
+    }
+
+    protected function decide(User $actor, array $draft, string $onMatch, array $run): array
+    {
+        $plan = ['changes' => [], 'notes' => [], 'match' => null];
+        $found = self::indexFind($run, 'customers', $this->claims($draft)['customers']);
+
+        if ($found && $found['model'] === null) {
+            return ['status' => 'duplicate', 'duplicate_of' => $found['line'], 'notes' => [__('crm.import.repeated', ['row' => $found['line']])]] + $plan;
+        }
 
         // Somebody else's customer: not filled in, not overwritten, and not
         // named. A second record for the same person would only be found as a
-        // duplicate later, so the row is left out and the report says why.
-        if ($existing && ! $existing->isVisibleTo($actor)) {
-            return ['skipped', [__('crm.import.matched_no_access')]];
+        // duplicate later, so the row is left out and says why.
+        if ($found && ! $found['visible']) {
+            return ['status' => 'skip', 'notes' => [__('crm.import.matched_no_access')]] + $plan;
         }
 
-        if (! $existing) {
-            $customer = $this->customers->create($actor, [
-                ...$fields,
-                'source' => $fields['source'] ?? 'import',
-                'custom_fields' => $custom,
-            ], $context['connection']);
-
-            if (filled($row['tags'] ?? null)) {
-                $notes[] = __('crm.import.tags_need_contact');
+        if (! $found) {
+            if ($draft['tags'] !== null) {
+                $plan['notes'][] = __('crm.import.tags_need_contact');
             }
 
-            return ['created', $notes];
+            return ['status' => 'create'] + $plan;
         }
+
+        /** @var Customer $existing */
+        $existing = $found['model'];
+        $plan['match'] = ['id' => $existing->id, 'name' => $existing->name];
 
         if ($onMatch === 'skip') {
-            return ['unchanged', [__('crm.import.matched_skipped', ['name' => $existing->name])]];
+            return ['status' => 'unchanged', 'notes' => [__('crm.import.matched_skipped', ['name' => $existing->name])]] + $plan;
         }
 
+        $fields = $draft['fields'];
         $changes = $onMatch === 'overwrite'
-            ? $fields
+            ? array_filter($fields, fn ($value, $key) => (string) $existing->getAttribute($key) !== (string) $value, ARRAY_FILTER_USE_BOTH)
             : array_filter($fields, fn ($value, $key) => blank($existing->getAttribute($key)), ARRAY_FILTER_USE_BOTH);
-
-        $customChanges = $onMatch === 'overwrite'
-            ? $custom
-            : array_filter($custom, fn ($value, $key) => blank($existing->custom_fields[$key] ?? null), ARRAY_FILTER_USE_BOTH);
-
-        if ($customChanges !== []) {
-            $changes['custom_fields'] = $customChanges;
-        }
 
         // Matched on phone/e-mail: never rename someone to a typo of themselves
         // unless the person chose to overwrite.
@@ -385,64 +245,84 @@ final class CustomerImport
             unset($changes['name']);
         }
 
-        $tagged = filled($row['tags'] ?? null) ? $this->applyTags($actor, $existing, (string) $row['tags'], $context, $notes) : false;
+        $customChanges = $onMatch === 'overwrite'
+            ? array_filter($draft['custom'], fn ($value, $key) => ($existing->custom_fields[$key] ?? null) !== $value, ARRAY_FILTER_USE_BOTH)
+            : array_filter($draft['custom'], fn ($value, $key) => blank($existing->custom_fields[$key] ?? null), ARRAY_FILTER_USE_BOTH);
+
+        $tags = $draft['tags'] !== null ? $this->tagsToAdd($existing, $draft['tags'], $run, $plan['notes']) : [];
+        $placed = $run['connection'] && $this->wouldPlace($actor, $existing, $run['connection']->id, $onMatch === 'overwrite');
+
+        $plan['update'] = $changes;
+        $plan['update_custom'] = $customChanges;
+        $plan['tags'] = $tags;
+        $plan['changes'] = [
+            ...array_map(fn ($key) => $key === 'owner_user_id' ? 'owner' : $key, array_keys($changes)),
+            ...array_map(fn ($key) => 'custom.'.$key, array_keys($customChanges)),
+            ...($tags !== [] ? ['tags'] : []),
+            ...($placed ? ['connection'] : []),
+        ];
+
+        return ['status' => $plan['changes'] !== [] ? 'update' : 'unchanged'] + $plan;
+    }
+
+    protected function write(User $actor, array $draft, array $plan, string $onMatch, array &$run): string
+    {
+        if ($plan['status'] === 'create') {
+            $customer = $this->customers->create($actor, [
+                ...$draft['fields'],
+                'source' => $draft['fields']['source'] ?? 'import',
+                'custom_fields' => $draft['custom'],
+            ], $run['connection']);
+
+            self::indexAdd($run, 'customers', $this->claims($draft)['customers'], ['model' => $customer, 'visible' => true, 'line' => null]);
+
+            return 'created';
+        }
+
+        /** @var Customer $existing */
+        $existing = Customer::query()->findOrFail($plan['match']['id']);
+        $changes = $plan['update'] ?? [];
+
+        if (($plan['update_custom'] ?? []) !== []) {
+            $changes['custom_fields'] = $plan['update_custom'];
+        }
 
         if ($changes !== []) {
             $this->customers->update($existing, $actor, $changes);
         }
 
-        $placed = $context['connection']
-            && $this->customers->placeOnConnection($existing, $actor, $context['connection'], replace: $onMatch === 'overwrite');
+        $tagged = false;
 
-        return [$changes !== [] || $tagged || $placed ? 'updated' : 'unchanged', $notes];
+        if (($plan['tags'] ?? []) !== []) {
+            $current = $this->currentTags($existing);
+            $this->customers->syncTags($existing, $actor, array_values(array_unique([...$current, ...$plan['tags']])));
+            $tagged = true;
+        }
+
+        $placed = $run['connection']
+            && $this->customers->placeOnConnection($existing, $actor, $run['connection'], replace: $onMatch === 'overwrite');
+
+        return $changes !== [] || $tagged || $placed ? 'updated' : 'unchanged';
     }
 
     /**
-     * The customer with this phone or e-mail: one the importer sees, else any
-     * in the workspace.
+     * The tags of a cell this customer does not have yet.
+     *
+     * @param  list<string>  $notes
+     * @return list<int>
      */
-    private function match(User $actor, ?string $phone, ?string $email): ?Customer
-    {
-        if (! $phone && ! $email) {
-            return null;
-        }
-
-        $matches = Customer::query()
-            ->where('customers.tenant_id', $actor->tenant_id)
-            ->where(function ($q) use ($phone, $email) {
-                if ($phone) {
-                    $q->orWhereIn('phone', PhoneVariants::of($phone));
-                }
-
-                if ($email) {
-                    $q->orWhere('email', $email);
-                }
-            })
-            ->orderBy('id');
-
-        return (clone $matches)->visibleTo($actor)->first() ?? $matches->first();
-    }
-
-    private function owner(string $value, array $context): ?int
-    {
-        $needle = mb_strtolower($value);
-
-        return $context['users']->first(fn (User $u) => mb_strtolower((string) $u->email) === $needle || mb_strtolower($u->name) === $needle)?->id;
-    }
-
-    /** @param  list<string>  $notes */
-    private function applyTags(User $actor, Customer $customer, string $value, array $context, array &$notes): bool
+    private function tagsToAdd(Customer $customer, string $value, array $run, array &$notes): array
     {
         if (! $customer->contacts()->exists()) {
             $notes[] = __('crm.import.tags_need_contact');
 
-            return false;
+            return [];
         }
 
         $ids = [];
 
         foreach (array_filter(array_map('trim', preg_split('/[,;|]/', $value) ?: [])) as $name) {
-            $tag = $context['tags'][mb_strtolower($name)] ?? null;
+            $tag = $run['tags'][mb_strtolower($name)] ?? null;
 
             if ($tag) {
                 $ids[] = $tag->id;
@@ -451,21 +331,38 @@ final class CustomerImport
             }
         }
 
-        if ($ids === []) {
-            return false;
-        }
+        return array_values(array_diff(array_unique($ids), $this->currentTags($customer)));
+    }
 
-        $current = \DB::table('contact_tags')->join('contacts', 'contacts.id', '=', 'contact_tags.contact_id')
+    /** @return list<int> */
+    private function currentTags(Customer $customer): array
+    {
+        return DB::table('contact_tags')->join('contacts', 'contacts.id', '=', 'contact_tags.contact_id')
             ->where('contacts.customer_id', $customer->id)->distinct()->pluck('contact_tags.tag_id')->map(fn ($id) => (int) $id)->all();
-        $next = array_values(array_unique([...$current, ...$ids]));
+    }
 
-        if (count($next) === count($current)) {
-            return false;
+    /** Whether placeOnConnection would change anything, without changing it. */
+    private function wouldPlace(User $actor, Customer $customer, int $connectionId, bool $replace): bool
+    {
+        $onIt = DB::table('customer_connections')->where('customer_id', $customer->id)->where('connection_id', $connectionId)->exists();
+
+        if (! $replace) {
+            $placed = DB::table('customer_connections')->where('customer_id', $customer->id)->exists()
+                || DB::table('contact_connections')
+                    ->join('contacts', 'contacts.id', '=', 'contact_connections.contact_id')
+                    ->where('contacts.customer_id', $customer->id)
+                    ->exists();
+
+            return ! $placed;
         }
 
-        $this->customers->syncTags($customer, $actor, $next);
+        $others = DB::table('customer_connections')
+            ->where('customer_id', $customer->id)
+            ->where('connection_id', '!=', $connectionId)
+            ->when(! $actor->canAccessAllConnections(), fn ($q) => $q->whereIn('connection_id', $actor->accessibleConnectionIds()))
+            ->exists();
 
-        return true;
+        return ! $onIt || $others;
     }
 
     private static function status(string $value): ?string
@@ -485,129 +382,5 @@ final class CustomerImport
         }
 
         return null;
-    }
-
-    /**
-     * A header the way columns are compared and remembered: no accents, no
-     * case, punctuation as spaces.
-     */
-    public static function headerKey(string $header): string
-    {
-        return trim((string) preg_replace('/\s+/', ' ', (string) preg_replace('/[^a-z0-9 ]+/', ' ', Str::lower(Str::ascii($header)))));
-    }
-
-    /**
-     * For each column: a few of its values, and the kind of custom field it
-     * looks like — what the dashboard shows when it asks what a column is.
-     *
-     * @param  list<string>  $headers
-     * @param  list<list<string>>  $rows
-     * @return list<array{type: string, options: list<string>, samples: list<string>}>
-     */
-    private static function describeColumns(array $headers, array $rows): array
-    {
-        $columns = [];
-
-        foreach (array_keys($headers) as $index) {
-            $values = array_map(fn ($row) => trim((string) ($row[$index] ?? '')), $rows);
-            $guess = ImportValue::guess($values);
-
-            $columns[] = $guess + [
-                'samples' => array_values(array_slice(array_unique(array_filter($values, fn ($value) => $value !== '')), 0, 3)),
-            ];
-        }
-
-        return $columns;
-    }
-
-    /**
-     * @param  list<string>  $headers
-     * @param  list<array{key: string, label: string}>  $customFields
-     * @param  array<int, string>  $remembered  index => field or ImportMemory::IGNORED, from earlier imports
-     * @return array<string, int|null>
-     */
-    public static function guessMapping(array $headers, array $customFields = [], array $remembered = []): array
-    {
-        $normalize = fn ($text) => self::headerKey((string) $text);
-        $normalized = array_map($normalize, $headers);
-        $mapping = array_fill_keys(self::FIELDS, null);
-        $taken = [];
-
-        foreach ($customFields as $field) {
-            $mapping['custom.'.$field['key']] = null;
-        }
-
-        // What the workspace did with these columns before comes first —
-        // including leaving one out, which is not then guessed again. A choice
-        // naming a field that no longer exists is passed over.
-        foreach ($remembered as $index => $field) {
-            if (! isset($headers[$index])) {
-                continue;
-            }
-
-            if ($field === ImportMemory::IGNORED) {
-                $taken[$index] = true;
-            } elseif (array_key_exists($field, $mapping) && $mapping[$field] === null) {
-                $mapping[$field] = $index;
-                $taken[$index] = true;
-            }
-        }
-
-        // Custom fields next, by their exact label or key: a column named
-        // after the workspace's own field is that field, not a guess.
-        foreach ($customFields as $field) {
-            if ($mapping['custom.'.$field['key']] !== null) {
-                continue;
-            }
-
-            foreach ($normalized as $index => $header) {
-                if (! isset($taken[$index]) && $header !== '' && in_array($header, [$normalize($field['label']), $normalize($field['key'])], true)) {
-                    $mapping['custom.'.$field['key']] = $index;
-                    $taken[$index] = true;
-                    break;
-                }
-            }
-        }
-
-        foreach (self::HEADER_WORDS as $field => $words) {
-            if ($mapping[$field] !== null) {
-                continue;
-            }
-
-            foreach ($normalized as $index => $header) {
-                if (isset($taken[$index]) || $header === '') {
-                    continue;
-                }
-
-                if (array_intersect($words, explode(' ', $header)) !== [] || in_array($header, $words, true)) {
-                    $mapping[$field] = $index;
-                    $taken[$index] = true;
-                    break;
-                }
-            }
-        }
-
-        return $mapping;
-    }
-
-    /**
-     * @param  list<string>  $row
-     * @param  array<string, int|null>  $mapping
-     * @return array<string, string|null>
-     */
-    private function mapRow(array $row, array $mapping): array
-    {
-        $out = [];
-
-        foreach ($mapping as $field => $index) {
-            $out[$field] = $index === null ? null : ($row[(int) $index] ?? null);
-        }
-
-        return $out;
-    }
-
-    private function cacheKey(int $tenantId, string $token): string
-    {
-        return "crm:customer-import:{$tenantId}:{$token}";
     }
 }

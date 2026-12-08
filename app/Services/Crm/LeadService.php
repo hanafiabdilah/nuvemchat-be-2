@@ -80,6 +80,17 @@ class LeadService
     }
 
     /**
+     * A lead about a customer the caller already holds — an import, which
+     * may have just made the customer and handed them to someone else.
+     *
+     * @param  array<string, mixed>  $data  validated
+     */
+    public function createFor(User $actor, \App\Models\Customer $customer, array $data): Lead
+    {
+        return $this->persist($actor->tenant_id, $customer, null, $data, $actor);
+    }
+
+    /**
      * A lead about the person in a conversation, written by a flow: nobody is
      * in charge of it until someone (or an automation) gives it to them.
      *

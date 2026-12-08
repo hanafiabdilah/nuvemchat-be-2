@@ -151,6 +151,17 @@ return [
         'matched_skipped' => 'Already a customer (:name); left unchanged.',
         'matched_no_access' => 'There is already a customer with this phone or e-mail, but you do not have access to them; the row was not imported.',
         'no_area_code' => 'The number :value has no area code (DDD), so it was not saved. Choose the area code in the import to keep it.',
+        'lead_empty' => 'The file needs a header row and at least one lead.',
+        'lead_too_many' => 'The file has more than :max leads. Split it into smaller files.',
+        'lead_name_required' => 'Choose the column with the lead name (the business or the person).',
+        'lead_name_empty' => 'The lead name is empty.',
+        'lead_no_access' => 'There is already a lead with this tax id, website, phone or e-mail, but you do not have access to it; the row was not imported.',
+        'lead_matched_skipped' => 'Already a lead (:name); left unchanged.',
+        'lead_existing_customer' => 'The lead goes with the customer you already have: :name.',
+        'invalid_website' => 'The website ":value" is not a valid address and was left out.',
+        'invalid_value' => 'The value ":value" was not understood as money and was left out.',
+        'new_groups' => 'New group, made by the import: :names|New groups, made by the import: :names',
+        'repeated' => 'Same person or business as row :row of this file.',
         // Column names of an address book (a .vcf or a Google Contacts CSV) read as a spreadsheet.
         'columns' => [
             'name' => 'Name',

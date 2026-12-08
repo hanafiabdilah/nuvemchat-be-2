@@ -151,6 +151,17 @@ return [
         'matched_skipped' => 'Já é cliente (:name); mantido sem alterações.',
         'matched_no_access' => 'Já existe um cliente com este telefone ou e-mail, mas você não tem acesso a ele; a linha não foi importada.',
         'no_area_code' => 'O número :value está sem DDD e não foi salvo. Escolha o DDD na importação para mantê-lo.',
+        'lead_empty' => 'O arquivo precisa de uma linha de cabeçalho e de pelo menos um lead.',
+        'lead_too_many' => 'O arquivo tem mais de :max leads. Divida-o em arquivos menores.',
+        'lead_name_required' => 'Escolha a coluna com o nome do lead (a empresa ou a pessoa).',
+        'lead_name_empty' => 'O nome do lead está vazio.',
+        'lead_no_access' => 'Já existe um lead com este CNPJ, site, telefone ou e-mail, mas você não tem acesso a ele; a linha não foi importada.',
+        'lead_matched_skipped' => 'Já é um lead (:name); mantido sem alterações.',
+        'lead_existing_customer' => 'O lead fica com o cliente que você já tem: :name.',
+        'invalid_website' => 'O site ":value" não é um endereço válido e ficou de fora.',
+        'invalid_value' => 'O valor ":value" não foi entendido como dinheiro e ficou de fora.',
+        'new_groups' => 'Grupo novo, criado na importação: :names|Grupos novos, criados na importação: :names',
+        'repeated' => 'Mesma pessoa ou empresa da linha :row deste arquivo.',
         // Colunas de uma agenda (.vcf ou CSV do Google Contatos) lida como planilha.
         'columns' => [
             'name' => 'Nome',

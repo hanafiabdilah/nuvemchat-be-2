@@ -84,6 +84,7 @@ use App\Http\Controllers\Api\Crm\CrmExportController;
 use App\Http\Controllers\Api\Crm\CrmReportController;
 use App\Http\Controllers\Api\Crm\CustomerController;
 use App\Http\Controllers\Api\Crm\CustomerImportController;
+use App\Http\Controllers\Api\Crm\LeadImportController;
 use App\Http\Controllers\Api\Crm\CustomerSalesController;
 use App\Http\Controllers\Api\Crm\CustomFieldController;
 use App\Http\Controllers\Api\Crm\DealController;
@@ -696,6 +697,7 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
                 // Bulk changes and spreadsheets in — before the {id} routes.
                 Route::post('/bulk', [CrmBulkController::class, 'customers'])->middleware(['permission:customers.update|customers.delete', 'throttle:30,1']);
                 Route::post('/import/preview', [CustomerImportController::class, 'preview'])->middleware(['permission:crm-data.import', 'throttle:20,1']);
+                Route::post('/import/review', [CustomerImportController::class, 'review'])->middleware(['permission:crm-data.import', 'throttle:60,1,crm-import-review']);
                 Route::post('/import', [CustomerImportController::class, 'commit'])->middleware(['permission:crm-data.import', 'throttle:20,1']);
                 Route::get('/owners', [CustomerController::class, 'owners'])->middleware('permission:customers.view|companies.view|leads.view|deals.view|crm-tasks.manage');
                 Route::post('/', [CustomerController::class, 'store'])->middleware('permission:customers.update');
@@ -810,6 +812,10 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
 
             Route::prefix('leads')->group(function () {
                 Route::get('/', [LeadController::class, 'index'])->middleware('permission:leads.view');
+                // A spreadsheet of leads: preview, review, import — before the {id} routes.
+                Route::post('/import/preview', [LeadImportController::class, 'preview'])->middleware(['permission:crm-data.import', 'permission:leads.manage', 'throttle:20,1']);
+                Route::post('/import/review', [LeadImportController::class, 'review'])->middleware(['permission:crm-data.import', 'permission:leads.manage', 'throttle:60,1,crm-import-review']);
+                Route::post('/import', [LeadImportController::class, 'commit'])->middleware(['permission:crm-data.import', 'permission:leads.manage', 'throttle:20,1']);
                 Route::post('/', [LeadController::class, 'store'])->middleware('permission:leads.manage');
                 Route::get('/{id}', [LeadController::class, 'show'])->middleware('permission:leads.view');
                 Route::put('/{id}', [LeadController::class, 'update'])->middleware('permission:leads.manage');
