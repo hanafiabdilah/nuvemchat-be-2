@@ -1121,6 +1121,9 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
     // moment the phone pairs, which is the same act as connecting.
     Route::put('/connections/{id}/history-import', [ConnectionController::class, 'updateHistoryImport'])->middleware('permission:connections.connect');
     Route::post('/connections/{id}/history-import/rerun', [ConnectionController::class, 'rerunHistoryImport'])->middleware(['permission:connections.connect', 'throttle:6,1']);
+    // Throttle with its own prefix: the bare `throttle:6,1` above shares one
+    // counter per user with every route that spells it the same way.
+    Route::post('/connections/{id}/phone-contacts/import', [ConnectionController::class, 'importPhoneContacts'])->middleware(['permission:connections.connect', 'throttle:6,1,phone-contacts-import']);
     Route::put('/connections/{id}/ai-suggest', [ConnectionController::class, 'updateAiSuggest'])->middleware(['feature:ai_agent_hub', 'permission:connections.update']);
 
     // "Respond with AI" — tenant-managed AI agents (openai/gemini/anthropic keys).

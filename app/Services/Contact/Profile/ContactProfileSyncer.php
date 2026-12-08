@@ -84,9 +84,9 @@ class ContactProfileSyncer
 
         $updates = [];
 
-        // A name typed by an agent outranks the channel — same rule as
-        // Contact::createFromExternalData.
-        if (! $contact->name_locked && filled($profile?->name) && $contact->name !== $profile->name) {
+        // A name typed by an agent, or saved in the phone's address book,
+        // outranks the channel — same rule as Contact::createFromExternalData.
+        if ($contact->mayTakeNameFrom(null) && filled($profile?->name) && $contact->name !== $profile->name) {
             $updates['name'] = $profile->name;
         }
 

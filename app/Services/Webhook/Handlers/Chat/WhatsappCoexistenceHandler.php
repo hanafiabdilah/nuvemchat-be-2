@@ -10,6 +10,7 @@ use App\Events\ConversationUpdated;
 use App\Jobs\ProcessCoexistenceWebhook;
 use App\Models\Connection;
 use App\Models\Contact;
+use App\Services\Contact\PhoneBookContacts;
 use App\Models\Conversation;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -275,7 +276,14 @@ class WhatsappCoexistenceHandler extends WhatsappOfficialHandler
             $name = trim((string) ($contactData['full_name'] ?? $contactData['first_name'] ?? ''));
 
             try {
-                Contact::createFromExternalData($connection, $phone, $name !== '' ? $name : $phone, $phone);
+                // A named entry follows the address-book rules (both spellings
+                // of a Brazilian mobile, manual > address book > push name);
+                // one without a name is kept as before, under its number.
+                if (PhoneBookContacts::usableName($name) !== null) {
+                    app(PhoneBookContacts::class)->save($connection, $phone, null, $name);
+                } else {
+                    Contact::createFromExternalData($connection, $phone, $phone, $phone);
+                }
                 $synced++;
             } catch (\Throwable $th) {
                 Log::warning('WhatsappCoexistenceHandler: contact sync entry skipped', [

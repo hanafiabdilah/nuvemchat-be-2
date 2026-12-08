@@ -19,6 +19,7 @@ use App\Models\Message;
 use App\Models\MessageReaction;
 use App\Models\ParkedInboundMessage;
 use App\Services\Message\Apiway\ButtonReply;
+use App\Services\Contact\PhoneBookContacts;
 use App\Services\Contact\Photo\ContactPhotoSyncer;
 use App\Services\Conversation\CallLog;
 use App\Services\Conversation\GroupConversationService;
@@ -220,6 +221,15 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         // photo alike; Remove distinguishes a change from a deletion.
         if ($type === 'Picture') {
             $this->handlePictureChange($connection, $event);
+
+            return;
+        }
+
+        // A contact saved or edited in the address book of the phone this
+        // connection runs on. The core forwards only live changes (its full
+        // sync is off), so a reconnect does not replay the whole book.
+        if ($type === 'Contact') {
+            $this->handleAddressBookContact($connection, $event);
 
             return;
         }
@@ -872,6 +882,45 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
      * Ringing, accepted and ended all rewrite the one note CallLog keys on
      * `CallID`.
      */
+    /**
+     * `{JID, Action: {fullName, firstName, pnJID?, lidJID?}}` — the name the
+     * seller gave a customer on the phone. Saved by PhoneBookContacts, which
+     * holds the rules (no duplicates, manual > address book > push name).
+     */
+    private function handleAddressBookContact(Connection $connection, array $event): void
+    {
+        $action = is_array($event['Action'] ?? null) ? $event['Action'] : [];
+        $jids = [
+            $action['pnJID'] ?? $action['PnJID'] ?? null,
+            $action['lidJID'] ?? $action['LidJID'] ?? null,
+            $event['JID'] ?? null,
+        ];
+
+        // Only a user JID is a number — never a group's or a `@lid`.
+        $phoneJid = collect($jids)->first(fn ($jid) => is_string($jid) && str_ends_with($jid, '@s.whatsapp.net'));
+        $phone = $this->extractPhone($phoneJid);
+        $lid = $this->lidFromJids($jids);
+
+        $name = trim((string) ($action['fullName'] ?? $action['FullName'] ?? ''));
+        if ($name === '') {
+            $name = trim((string) ($action['firstName'] ?? $action['FirstName'] ?? ''));
+        }
+
+        $outcome = app(PhoneBookContacts::class)->save($connection, $phone, $lid, $name);
+
+        Log::info('WhatsappApiwayHandler: address book contact', [
+            'connection_id' => $connection->id,
+            'outcome' => $outcome,
+            'identified_by' => $phone !== null ? 'phone' : ($lid !== null ? 'lid' : 'none'),
+        ]);
+
+        // The entry may be the first event to tie this `@lid` to a number, and
+        // a customer's opening message held for that is delivered now.
+        if ($outcome !== PhoneBookContacts::IGNORED && $phone !== null && $lid !== null) {
+            $this->replayParked($connection, $lid);
+        }
+    }
+
     private function handleCallEvent(Connection $connection, string $type, array $event): void
     {
         // Media negotiation and latency probes. They say nothing a reader wants

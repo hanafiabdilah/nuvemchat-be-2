@@ -979,6 +979,47 @@ class ConnectionController extends Controller
     }
 
     /**
+     * Bring the address book of the phone an API Way connection runs on into
+     * the contacts, with the names the seller gave them. `create_missing`
+     * false only renames contacts that already exist (a seller's phone holds
+     * family and friends). Safe to repeat: nothing is ever duplicated.
+     */
+    public function importPhoneContacts(int $id, Request $request)
+    {
+        $validated = $request->validate([
+            'create_missing' => ['required', 'boolean'],
+        ]);
+
+        $connection = $request->user()->tenant->connections()->findOrFail($id);
+
+        if ($connection->channel !== Channel::WhatsappApiway) {
+            return response()->json([
+                'message' => 'Importing phone contacts is only available on WhatsApp API Way connections.',
+                'code' => 'channel_not_supported',
+            ], 422);
+        }
+
+        if ($connection->status !== ConnectionStatus::Active || empty($connection->credentials['instance_id'])) {
+            return response()->json([
+                'message' => 'Connect this number before importing its contacts.',
+                'code' => 'connection_inactive',
+            ], 422);
+        }
+
+        if (! \App\Jobs\ImportPhoneContacts::start($connection, (bool) $validated['create_missing'])) {
+            return response()->json([
+                'message' => 'A contact import is already running for this connection.',
+                'code' => 'contacts_import_running',
+            ], 409);
+        }
+
+        return response()->json([
+            'message' => 'Contact import started',
+            'data' => $connection->fresh()->toResource(ConnectionResource::class),
+        ], 200);
+    }
+
+    /**
      * Run the chat history import again. WhatsApp can keep sending history for
      * minutes after pairing, and a run that came too early has no other way
      * to see what arrived after it. Safe to repeat: chats already here are

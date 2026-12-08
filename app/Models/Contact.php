@@ -21,6 +21,7 @@ class Contact extends Model
         'channel',
         'name',
         'name_locked',
+        'name_source',
         'is_group',
         'username',
         'language',
@@ -35,19 +36,30 @@ class Contact extends Model
     ];
 
     /**
+     * The name came from the address book of the phone a connection runs on
+     * (`contacts.name_source`). It outranks the channel profile — the
+     * WhatsApp push name a customer gives themselves — and is outranked by a
+     * name typed by a person (`name_locked`).
+     */
+    public const NAME_SOURCE_PHONEBOOK = 'phonebook';
+
+    /**
      * @param  bool  $updateProfile  Whether a name/username on an EXISTING contact
      *                               may be overwritten. False for callers whose
      *                               input is not attributable to anyone — see
      *                               WidgetController: an anonymous visitor must
      *                               not be able to rename a customer's contact.
+     * @param  string|null  $nameSource  Where $name comes from: null = the
+     *                                   channel profile, or NAME_SOURCE_PHONEBOOK.
      */
-    public static function createFromExternalData(Connection $connection, string $externalId, string $name, ?string $username = null, bool $updateProfile = true): self
+    public static function createFromExternalData(Connection $connection, string $externalId, string $name, ?string $username = null, bool $updateProfile = true, ?string $nameSource = null): self
     {
         $contact = self::firstOrCreate([
             'external_id' => $externalId,
             'tenant_id' => $connection->tenant_id,
         ], [
             'name' => $name,
+            'name_source' => $nameSource,
             'username' => $username,
             'channel' => $connection->channel,
         ]);
@@ -61,8 +73,9 @@ class Contact extends Model
             // Khusus Instagram: tolak juga jika $name berupa numeric ID (placeholder id user/bisnis Instagram).
             $isInstagramIdPlaceholder = $connection->channel === Channel::Instagram && ctype_digit($name);
 
-            if (!$contact->name_locked && $name && $name !== $externalId && !$isInstagramIdPlaceholder && $contact->name !== $name) {
+            if ($contact->mayTakeNameFrom($nameSource) && $name && $name !== $externalId && !$isInstagramIdPlaceholder && $contact->name !== $name) {
                 $updates['name'] = $name;
+                $updates['name_source'] = $nameSource;
             }
 
             // Update username jika ada dan berbeda
@@ -76,6 +89,21 @@ class Contact extends Model
         }
 
         return $contact;
+    }
+
+    /**
+     * Manual > phone address book > channel profile. A name typed by a person
+     * is never overwritten; a name from the address book is overwritten only
+     * by the address book again — so a customer saved as "Maria Silva -
+     * Cliente Centro" does not turn back into "Mari 🌸" on her next message.
+     */
+    public function mayTakeNameFrom(?string $source): bool
+    {
+        if ($this->name_locked) {
+            return false;
+        }
+
+        return $this->name_source !== self::NAME_SOURCE_PHONEBOOK || $source === self::NAME_SOURCE_PHONEBOOK;
     }
 
     protected $casts = [
