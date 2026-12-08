@@ -15,6 +15,9 @@ use App\Models\Broadcast;
 use App\Models\Connection;
 use App\Models\Conversation;
 use App\Services\Broadcast\BroadcastService;
+use App\Services\Crm\CrmBulk;
+use App\Services\Crm\CustomerFilter;
+use App\Services\Email\EmailHtml;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
@@ -89,7 +92,7 @@ class BroadcastController extends Controller
      */
     public function store(Request $request)
     {
-        $data = $this->validatePayload($request);
+        $data = $this->withEmailHtml($this->validatePayload($request));
         $connection = $this->resolveConnection($request, (int) $data['connection_id']);
 
         $this->assertChannelAccepts($connection, ContentType::from($data['content_type']), $data['rate_per_minute'] ?? null);
@@ -278,7 +281,7 @@ class BroadcastController extends Controller
             ]);
         }
 
-        $data = $this->validatePayload($request);
+        $data = $this->withEmailHtml($this->validatePayload($request));
         $connection = $this->resolveConnection($request, (int) $data['connection_id']);
 
         $this->assertChannelAccepts($connection, ContentType::from($data['content_type']), $data['rate_per_minute'] ?? null);
@@ -390,7 +393,14 @@ class BroadcastController extends Controller
             'payload.language' => [Rule::requiredIf($contentType === ContentType::Template->value), 'string'],
             'payload.components' => ['nullable', 'array'],
 
-            'payload.body' => [Rule::requiredIf(in_array($contentType, [ContentType::Text->value, ContentType::Email->value], true)), 'string'],
+            // An e-mail written in the rich editor arrives as `html`; its text
+            // part is derived from it (withEmailHtml), so `body` is only
+            // required of the plain kind.
+            'payload.body' => [Rule::requiredIf(
+                $contentType === ContentType::Text->value
+                || ($contentType === ContentType::Email->value && ! $request->filled('payload.html'))
+            ), 'nullable', 'string'],
+            'payload.html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
             'payload.subject' => [Rule::requiredIf($contentType === ContentType::Email->value), 'string', 'max:255'],
 
             'payload.media_type' => [Rule::requiredIf($contentType === ContentType::Media->value), Rule::in(['image', 'video', 'document', 'audio'])],
@@ -409,6 +419,127 @@ class BroadcastController extends Controller
             'rate_per_minute' => ['nullable', 'integer', 'min:1'],
             'start_now' => ['nullable', 'boolean'],
         ]);
+    }
+
+    /**
+     * Clean an e-mail campaign's HTML once, when it is saved, and derive the
+     * text part from it. Only e-mail carries HTML; any other kind loses the key.
+     */
+    private function withEmailHtml(array $data): array
+    {
+        $html = $data['payload']['html'] ?? null;
+        unset($data['payload']['html']);
+
+        if ($data['content_type'] !== ContentType::Email->value || ! is_string($html) || $html === '') {
+            return $data;
+        }
+
+        $clean = EmailHtml::sanitize($html);
+
+        if ($clean === null) {
+            throw ValidationException::withMessages(['payload.html' => __('validation.required', ['attribute' => 'body'])]);
+        }
+
+        $data['payload']['html'] = $clean;
+        $data['payload']['body'] = EmailHtml::toText($clean);
+
+        return $data;
+    }
+
+    /**
+     * E-mail the same message to CRM customers, picked on the customer list
+     * (by id, or every row of the current filter).
+     *
+     * A campaign underneath, like the inbox send: one mail per person, each its
+     * own thread, with the e-mail channel's pace, a delivery report, opt-outs
+     * honoured at send time, and retry. Customers without an address are
+     * counted and left out rather than failing the selection — the list lets
+     * people select everyone, and most CRMs have a few rows with a phone only.
+     *
+     * Addresses become the campaign's recipients by value, so the e-mail
+     * contact (and through CustomerResolver, the link back to the customer) is
+     * made when each mail goes out, the same as a composed one.
+     */
+    public function storeForCustomers(Request $request)
+    {
+        $data = $request->validate([
+            'connection_id' => ['required', 'integer'],
+            'name' => ['nullable', 'string', 'max:255'],
+            'subject' => ['required', 'string', 'max:255'],
+            'html' => ['required', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            'rate_per_minute' => ['nullable', 'integer', 'min:1'],
+            'ids' => ['required_without:filters', 'array', 'max:'.CrmBulk::MAX_IDS],
+            'ids.*' => ['integer'],
+            'filters' => ['required_without:ids', 'array'],
+        ]);
+
+        $user = $request->user();
+        $connection = $this->resolveConnection($request, (int) $data['connection_id']);
+        $this->assertChannelAccepts($connection, ContentType::Email, $data['rate_per_minute'] ?? null);
+
+        $html = EmailHtml::sanitize($data['html']);
+
+        if ($html === null) {
+            throw ValidationException::withMessages(['html' => __('validation.required', ['attribute' => 'body'])]);
+        }
+
+        $query = isset($data['ids'])
+            ? CustomerFilter::query($user)->whereIn('customers.id', $data['ids'])
+            : CustomerFilter::query($user, validator($data['filters'], CustomerFilter::listRules())->validate());
+
+        if ((clone $query)->count() > CrmBulk::MAX_MATCHING) {
+            throw ValidationException::withMessages(['filters' => __('crm.bulk.too_many', ['max' => CrmBulk::MAX_MATCHING])]);
+        }
+
+        $recipients = [];
+        $withoutEmail = 0;
+
+        foreach ($query->get(['customers.id', 'customers.name', 'customers.email']) as $customer) {
+            $email = strtolower(trim((string) $customer->email));
+
+            if ($email === '' || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+                $withoutEmail++;
+
+                continue;
+            }
+
+            $recipients[] = ['address' => $email, 'name' => $customer->name];
+        }
+
+        if ($recipients === []) {
+            throw ValidationException::withMessages([
+                'ids' => 'None of the selected customers has an e-mail address.',
+            ]);
+        }
+
+        $subject = trim($data['subject']);
+
+        $broadcast = DB::transaction(function () use ($data, $connection, $user, $subject, $html, $recipients) {
+            $broadcast = Broadcast::create([
+                'tenant_id' => $connection->tenant_id,
+                'connection_id' => $connection->id,
+                'created_by' => $user->id,
+                'name' => trim((string) ($data['name'] ?? '')) ?: mb_substr('E-mail: '.$subject, 0, 255),
+                'status' => Status::Draft,
+                'content_type' => ContentType::Email,
+                'payload' => ['subject' => $subject, 'body' => EmailHtml::toText($html), 'html' => $html],
+                'rate_per_minute' => $data['rate_per_minute'] ?? $connection->channel->broadcastDefaultRatePerMinute(),
+            ]);
+
+            $this->broadcasts->createRecipients($broadcast, $connection, [], $recipients, $user);
+
+            return $broadcast;
+        });
+
+        $this->broadcasts->start($broadcast);
+
+        return (new BroadcastResource($broadcast->fresh(['connection', 'creator', 'tag'])))
+            ->additional(['meta' => [
+                'recipients' => $broadcast->total_recipients,
+                'without_email' => $withoutEmail,
+            ]])
+            ->response()
+            ->setStatusCode(201);
     }
 
     /**

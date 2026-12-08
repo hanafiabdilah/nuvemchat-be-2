@@ -7,6 +7,7 @@ use App\Enums\Message\SenderType;
 use App\Exceptions\ConnectionException;
 use App\Models\Conversation;
 use App\Models\Message;
+use App\Services\Email\EmailHtml;
 use App\Services\Email\EmailInboxClientFactory;
 use App\Services\Email\EmailSmtpTransportFactory;
 use App\Services\Media\MediaFilename;
@@ -45,7 +46,8 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
     {
         // E-mail reply may carry text and/or multiple file attachments.
         validator($data, [
-            'message' => ['required_without:attachments', 'nullable', 'string'],
+            'message' => ['required_without_all:attachments,html', 'nullable', 'string'],
+            'html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
             'attachments' => ['nullable', 'array', 'max:20'],
             'attachments.*' => ['file', 'max:25600'],
             'replied_message_id' => 'nullable|integer|exists:messages,id',
@@ -122,16 +124,21 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
      * body, no quoted original and no In-Reply-To/References threading headers.
      * The conversation must already carry the recipient on its contact.
      *
+     * When $html is given (the dashboard's editor), it is the body and $body is
+     * ignored: the plain-text part is derived from the HTML, so the two parts
+     * of one mail never say different things.
+     *
      * @param array<int, UploadedFile> $attachments
      */
-    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = []): Message
+    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = [], ?string $html = null): Message
     {
         $connection = $conversation->connection;
         $credentials = $this->credentials($connection->credentials ?? []);
         $password = $this->decryptPassword($credentials);
         $recipient = $this->recipientEmail($conversation);
 
-        $newText = trim($body);
+        $html = EmailHtml::sanitize($html);
+        $newText = $html !== null ? EmailHtml::toText($html) : trim($body);
         $subject = trim($subject);
         if ($subject === '') {
             $subject = '(no subject)';
@@ -143,6 +150,10 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             ->to(new Address($recipient, $conversation->contact?->name ?: ''))
             ->subject($subject)
             ->text($newText);
+
+        if ($html !== null) {
+            $email->html(EmailHtml::document($html));
+        }
 
         $email->getHeaders()->addIdHeader('Message-ID', $messageId);
 
@@ -161,6 +172,9 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         ];
         if ($storedAttachments !== []) {
             $emailMeta['attachments'] = $storedAttachments;
+        }
+        if ($html !== null) {
+            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::document($html));
         }
 
         $message = $conversation->messages()->create([
@@ -446,7 +460,8 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         $recipient = $this->recipientEmail($conversation);
         $original = $this->originalMessage($conversation, $data['replied_message_id'] ?? null);
 
-        $newText = trim((string) ($data['message'] ?? ''));
+        $html = EmailHtml::sanitize(is_string($data['html'] ?? null) ? $data['html'] : null);
+        $newText = $html !== null ? EmailHtml::toText($html) : trim((string) ($data['message'] ?? ''));
         $messageId = $this->generateMessageId($credentials['email']);
         $subject = $this->replySubject($original?->meta['email']['subject'] ?? null);
         $originalMessageId = $original?->meta['email']['message_id'] ?? $original?->external_id;
@@ -458,6 +473,10 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             ->to(new Address($recipient, $conversation->contact?->name ?: ''))
             ->subject($subject)
             ->text($body);
+
+        if ($html !== null) {
+            $email->html(EmailHtml::document($html.$this->htmlQuote($conversation, $original)));
+        }
 
         $email->getHeaders()->addIdHeader('Message-ID', $messageId);
 
@@ -488,6 +507,11 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         ];
         if ($storedAttachments !== []) {
             $emailMeta['attachments'] = $storedAttachments;
+        }
+        // Only the new part is kept, like `body`: the quoted original is the
+        // message right above this one in the thread already.
+        if ($html !== null) {
+            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::document($html));
         }
 
         $message = $conversation->messages()->create([
@@ -586,6 +610,34 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         return rtrim($newText) . "\n\n"
             . "Em {$date}, {$fromName} <{$fromEmail}> escreveu:\n"
             . $quotedBody;
+    }
+
+    /**
+     * The quoted original under an HTML reply. Quoted from the stored text, not
+     * the original's HTML: that HTML came from a stranger's mail client, with
+     * its own styles that would leak over the reply when nested inside it.
+     */
+    private function htmlQuote(Conversation $conversation, ?Message $original): string
+    {
+        if (! $original) {
+            return '';
+        }
+
+        $emailMeta = $original->meta['email'] ?? [];
+        $fromEmail = (string) ($emailMeta['from'] ?? $conversation->contact?->external_id ?? '');
+        $fromName = $conversation->contact?->name ?: $fromEmail;
+        $header = "Em {$this->messageDate($original)}, {$fromName} <{$fromEmail}> escreveu:";
+
+        return '<br /><div style="color:#57606a">'.EmailHtml::fromText($header).'</div>'
+            .'<blockquote>'.EmailHtml::fromText(trim((string) $original->body)).'</blockquote>';
+    }
+
+    private function storeHtml(string $document): string
+    {
+        $path = 'media/'.MediaFilename::token().'/body.html';
+        MediaStorage::disk()->put($path, $document);
+
+        return $path;
     }
 
     private function messageDate(Message $message): string

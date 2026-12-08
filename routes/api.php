@@ -73,6 +73,7 @@ use App\Http\Controllers\Api\ContactController;
 use App\Http\Controllers\Api\CallController;
 use App\Http\Controllers\Api\ConnectionCallingController;
 use App\Http\Controllers\Api\ConversationController;
+use App\Http\Controllers\Api\EmailRecipientController;
 use App\Http\Controllers\Api\ConversationFlowController;
 use App\Http\Controllers\Api\ConversationNoteController;
 use App\Http\Controllers\Api\Credits\CreditController;
@@ -559,6 +560,9 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
         Route::get('/conversations', [ConversationController::class, 'index']);
         Route::post('/conversations', [ConversationController::class, 'store']);
         Route::post('/conversations/compose-email', [ConversationController::class, 'composeEmail']);
+        // Suggestions for the composer's "To" box: CRM customers with an
+        // address and the people already e-mailed. Wired to a text box.
+        Route::get('/email/recipients', [EmailRecipientController::class, 'index'])->middleware('throttle:120,1,email-recipients');
         Route::get('/conversations/{id}', [ConversationController::class, 'show']);
         Route::get('/conversations/{id}/variables', [ConversationController::class, 'variables']);
         Route::get('/conversations/{id}/participants', [ConversationController::class, 'participants']);
@@ -892,6 +896,11 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
             // it needs both halves of the create/send split `store` + `start` do.
             Route::post('/broadcasts/conversations', [BroadcastController::class, 'storeForConversations'])
                 ->middleware(['permission:broadcasts.create', 'permission:broadcasts.send']);
+            // One e-mail to CRM customers picked on the customer list. Same
+            // create-and-start in one click as above, plus the customer list's
+            // own gates (`crm`, customers.view).
+            Route::post('/broadcasts/customers', [BroadcastController::class, 'storeForCustomers'])
+                ->middleware(['feature:'.Feature::Crm->value, 'permission:customers.view', 'permission:broadcasts.create', 'permission:broadcasts.send', 'throttle:20,1,broadcast-customers']);
             Route::get('/broadcasts/{id}', [BroadcastController::class, 'show'])->middleware('permission:broadcasts.view');
             Route::get('/broadcasts/{id}/recipients', [BroadcastController::class, 'recipients'])->middleware('permission:broadcasts.view');
             Route::put('/broadcasts/{id}', [BroadcastController::class, 'update'])->middleware('permission:broadcasts.create');

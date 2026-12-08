@@ -36,6 +36,7 @@ use App\Services\Conversation\SystemMessage;
 use App\Services\Gallery\GalleryMediaResolver;
 use App\Services\Gallery\GalleryStorage;
 use App\Services\Media\MediaStorage;
+use App\Services\Email\EmailHtml;
 use App\Services\Message\Handlers\EmailHandler;
 use App\Services\Message\ComposerVideo;
 use App\Services\Message\MessageService;
@@ -400,8 +401,13 @@ class ConversationController extends Controller
         $validated = $request->validate([
             'connection_id' => ['required', 'integer'],
             'to' => ['required', 'email'],
+            // Who the address belongs to, when the dashboard knows (a CRM
+            // customer picked from the recipient search). Without it the new
+            // contact is named after its own address.
+            'name' => ['nullable', 'string', 'max:255'],
             'subject' => ['nullable', 'string', 'max:255'],
-            'message' => ['required_without:attachments', 'nullable', 'string'],
+            'message' => ['required_without_all:attachments,html', 'nullable', 'string'],
+            'html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
             'attachments' => ['nullable', 'array', 'max:20'],
             'attachments.*' => ['file', 'max:25600'],
         ]);
@@ -431,8 +437,10 @@ class ConversationController extends Controller
                 $conversation,
                 $subject,
                 (string) ($validated['message'] ?? ''),
-                $request->file('attachments', [])
+                $request->file('attachments', []),
+                $validated['html'] ?? null,
             ),
+            trim((string) ($validated['name'] ?? '')) ?: null,
         );
     }
 
@@ -535,10 +543,10 @@ class ConversationController extends Controller
      *
      * @param  \Closure(Conversation, string): Message  $send
      */
-    private function sendIntoEmailThread(Connection $connection, string $to, string $subject, \Closure $send)
+    private function sendIntoEmailThread(Connection $connection, string $to, string $subject, \Closure $send, ?string $name = null)
     {
         $recipient = strtolower(trim($to));
-        $contact = Contact::createFromExternalData($connection, $recipient, $recipient);
+        $contact = Contact::createFromExternalData($connection, $recipient, $name ?? $recipient);
 
         // Reuse an open thread with the same recipient+subject instead of always
         // creating a new one — composing twice must not fork the conversation

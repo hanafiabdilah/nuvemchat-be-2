@@ -297,6 +297,11 @@ class BroadcastSender
                 $conversation,
                 (string) ($payload['subject'] ?? ''),
                 (string) ($payload['body'] ?? ''),
+                html: is_string($broadcast->payload['html'] ?? null)
+                    // Resolved again with escaping: a name holding "<" or "&"
+                    // must land in the HTML as text, not as markup.
+                    ? $this->variables->resolveHtml($broadcast->payload['html'], $recipient)
+                    : null,
             ),
         };
     }

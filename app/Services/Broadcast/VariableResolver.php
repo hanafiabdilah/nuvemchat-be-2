@@ -52,6 +52,20 @@ class VariableResolver
     }
 
     /**
+     * Rewrite the tokens in an HTML body, escaping each value: the person's
+     * name is text, and a name like "Tom & Jerry <Ltda>" must arrive as such.
+     */
+    public function resolveHtml(string $html, BroadcastRecipient $recipient): string
+    {
+        $values = array_map(
+            fn (string $value) => htmlspecialchars($value, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
+            $this->valuesFor($recipient),
+        );
+
+        return strtr($html, $values);
+    }
+
+    /**
      * @param  array<string, string>  $values
      */
     private function walk(mixed $node, array $values): mixed
