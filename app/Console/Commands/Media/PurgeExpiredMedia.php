@@ -209,6 +209,12 @@ class PurgeExpiredMedia extends Command
         }
 
         $meta['email']['attachments'] = array_map(function ($attachment) {
+            // A Gallery file sent from a template is the gallery's, not this
+            // message's: it was never copied here and does not expire with it.
+            if (is_array($attachment) && empty($attachment['path']) && isset($attachment['gallery_asset_id'])) {
+                return $attachment;
+            }
+
             unset($attachment['path']);
             $attachment['expired'] = true;
 

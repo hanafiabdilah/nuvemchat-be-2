@@ -302,6 +302,7 @@ class BroadcastSender
                     // must land in the HTML as text, not as markup.
                     ? $this->variables->resolveHtml($broadcast->payload['html'], $recipient)
                     : null,
+                galleryAttachmentIds: (array) ($broadcast->payload['gallery_attachments'] ?? []),
             ),
         };
     }

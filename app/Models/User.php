@@ -32,6 +32,8 @@ class User extends Authenticatable
         'locale',
         'ui_preferences',
         'notification_preferences',
+        'email_signature',
+        'email_signature_in_replies',
     ];
 
     /**
@@ -60,6 +62,7 @@ class User extends Authenticatable
             'two_factor_confirmed_at' => 'datetime',
             'ui_preferences' => 'array',
             'notification_preferences' => 'array',
+            'email_signature_in_replies' => 'boolean',
             'last_seen_at' => 'datetime',
             'offline_since' => 'datetime',
             'deactivated_at' => 'datetime',

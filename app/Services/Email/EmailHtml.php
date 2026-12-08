@@ -102,11 +102,33 @@ final class EmailHtml
     {
         return '<!DOCTYPE html><html><head><meta charset="utf-8">'
             .'<meta name="viewport" content="width=device-width, initial-scale=1">'
-            .'<style>p{margin:0}blockquote{margin:0 0 0 .8ex;border-left:2px solid #d0d7de;padding-left:1ex;color:#57606a}img{max-width:100%;height:auto}</style>'
-            .'</head><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#1f2328">'
+            .'<style>'.self::STYLES.'</style>'
+            .'</head><body style="'.self::BODY_STYLE.'">'
             .$fragment
             .'</body></html>';
     }
+
+    /**
+     * The copy kept for the dashboard (`html_path`). The same document, plus
+     * the rules again inside the body: the inbox reader sanitizes with
+     * DOMPurify, which drops the <head> and its <style>, so without this copy
+     * every Enter would show as a blank line in our own sent mail. The reader
+     * renders in a shadow root, so the scoped rules reach nothing else. A
+     * forward sends this document as is; mail clients that read only the head
+     * still have it there.
+     */
+    public static function archive(string $fragment): string
+    {
+        return self::document(
+            '<div class="pingly-mail"><style>'
+            .preg_replace('/(^|})([^{]+)\{/', '$1.pingly-mail $2{', self::STYLES)
+            .'</style>'.$fragment.'</div>'
+        );
+    }
+
+    private const STYLES = 'p{margin:0}blockquote{margin:0 0 0 .8ex;border-left:2px solid #d0d7de;padding-left:1ex;color:#57606a}img{max-width:100%;height:auto}';
+
+    private const BODY_STYLE = 'font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#1f2328';
 
     /** Plain text as a fragment: escaped, line breaks kept. */
     public static function fromText(string $text): string

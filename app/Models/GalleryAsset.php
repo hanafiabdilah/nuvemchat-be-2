@@ -6,8 +6,10 @@ use App\Enums\Gallery\AssetOrigin;
 use App\Enums\Gallery\AssetType;
 use App\Services\Media\MediaRetention;
 use App\Services\Media\MediaStorage;
+use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
 
 /**
@@ -152,6 +154,49 @@ class GalleryAsset extends Model
             'uuid' => $this->uuid,
             'filename' => $this->public_filename,
         ]);
+    }
+
+    /**
+     * The disk this row's bytes live on: the library's own disk for a file
+     * kept in the gallery, the message-media disk for a chat attachment, the
+     * published disk for everything uploaded for a flow, a campaign or the AI.
+     */
+    public function storageDisk(): Filesystem
+    {
+        if ($this->origin === AssetOrigin::Gallery) {
+            return Storage::disk((string) config('gallery.disk', 'local'));
+        }
+
+        return $this->origin === AssetOrigin::Message ? MediaStorage::disk() : MediaStorage::published();
+    }
+
+    /** The file itself, or null when its bytes are gone. */
+    public function contents(): ?string
+    {
+        try {
+            $contents = $this->storageDisk()->get($this->path);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return is_string($contents) ? $contents : null;
+    }
+
+    /**
+     * The name to give the file where a person will read it (an e-mail
+     * attachment): what it was called in the gallery, with the extension the
+     * stored file has when the display name lost it.
+     */
+    public function downloadName(): string
+    {
+        $name = trim((string) $this->name);
+        $extension = pathinfo((string) $this->public_filename, PATHINFO_EXTENSION);
+
+        if ($name === '') {
+            return (string) $this->public_filename;
+        }
+
+        return pathinfo($name, PATHINFO_EXTENSION) === '' && $extension !== '' ? $name.'.'.$extension : $name;
     }
 
     /** Bytes as a human figure, for notifications and logs. */

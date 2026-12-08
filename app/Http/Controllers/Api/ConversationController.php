@@ -406,10 +406,13 @@ class ConversationController extends Controller
             // contact is named after its own address.
             'name' => ['nullable', 'string', 'max:255'],
             'subject' => ['nullable', 'string', 'max:255'],
-            'message' => ['required_without_all:attachments,html', 'nullable', 'string'],
+            'message' => ['required_without_all:attachments,html,gallery_attachments', 'nullable', 'string'],
             'html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
             'attachments' => ['nullable', 'array', 'max:20'],
             'attachments.*' => ['file', 'max:25600'],
+            // Gallery files (a template's presentation), attached by reference.
+            'gallery_attachments' => ['nullable', 'array', 'max:'.EmailHandler::MAX_GALLERY_ATTACHMENTS],
+            'gallery_attachments.*' => ['integer'],
         ]);
 
         $connection = Connection::where('id', $validated['connection_id'])
@@ -439,6 +442,7 @@ class ConversationController extends Controller
                 (string) ($validated['message'] ?? ''),
                 $request->file('attachments', []),
                 $validated['html'] ?? null,
+                $validated['gallery_attachments'] ?? [],
             ),
             trim((string) ($validated['name'] ?? '')) ?: null,
         );

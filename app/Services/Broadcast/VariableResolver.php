@@ -57,12 +57,7 @@ class VariableResolver
      */
     public function resolveHtml(string $html, BroadcastRecipient $recipient): string
     {
-        $values = array_map(
-            fn (string $value) => htmlspecialchars($value, ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            $this->valuesFor($recipient),
-        );
-
-        return strtr($html, $values);
+        return self::fill($html, $recipient->displayName(), $recipient->address, html: true);
     }
 
     /**
@@ -92,16 +87,38 @@ class VariableResolver
      */
     private function valuesFor(BroadcastRecipient $recipient): array
     {
-        $name = $recipient->displayName();
+        return self::valuesForPerson($recipient->displayName(), $recipient->address);
+    }
+
+    /**
+     * The same tokens filled for one person outside a campaign — an e-mail
+     * written from a template in the composer or a reply. `$html` escapes the
+     * values, for a body that is markup.
+     */
+    public static function fill(string $text, string $name, string $address, bool $html = false): string
+    {
+        $values = self::valuesForPerson($name, $address);
+
+        if ($html) {
+            $values = array_map(fn (string $value) => htmlspecialchars($value, ENT_QUOTES | ENT_HTML5, 'UTF-8'), $values);
+        }
+
+        return strtr($text, $values);
+    }
+
+    /** @return array<string, string> */
+    private static function valuesForPerson(string $name, string $address): array
+    {
+        $name = $name !== '' ? $name : $address;
 
         $resolved = [
             'contact.name' => $name,
             // Enough for a greeting; a name that is only a phone number stays
             // whole rather than being cut at the first space it does not have.
             'contact.first_name' => trim(explode(' ', trim($name))[0] ?? $name),
-            'contact.phone' => $recipient->address,
-            'contact.email' => $recipient->address,
-            'contact.address' => $recipient->address,
+            'contact.phone' => $address,
+            'contact.email' => $address,
+            'contact.address' => $address,
         ];
 
         $values = [];

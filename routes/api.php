@@ -74,6 +74,8 @@ use App\Http\Controllers\Api\CallController;
 use App\Http\Controllers\Api\ConnectionCallingController;
 use App\Http\Controllers\Api\ConversationController;
 use App\Http\Controllers\Api\EmailRecipientController;
+use App\Http\Controllers\Api\EmailSignatureController;
+use App\Http\Controllers\Api\EmailTemplateController;
 use App\Http\Controllers\Api\ConversationFlowController;
 use App\Http\Controllers\Api\ConversationNoteController;
 use App\Http\Controllers\Api\Credits\CreditController;
@@ -563,6 +565,15 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
         // Suggestions for the composer's "To" box: CRM customers with an
         // address and the people already e-mailed. Wired to a text box.
         Route::get('/email/recipients', [EmailRecipientController::class, 'index'])->middleware('throttle:120,1,email-recipients');
+        // E-mail templates (shared ones need email-templates.manage, checked
+        // in the controller since a personal one needs nothing) and the
+        // person's own signature.
+        Route::get('/email/templates', [EmailTemplateController::class, 'index']);
+        Route::post('/email/templates', [EmailTemplateController::class, 'store'])->middleware('throttle:60,1,email-templates');
+        Route::put('/email/templates/{id}', [EmailTemplateController::class, 'update'])->middleware('throttle:60,1,email-templates');
+        Route::delete('/email/templates/{id}', [EmailTemplateController::class, 'destroy']);
+        Route::get('/email/signature', [EmailSignatureController::class, 'show']);
+        Route::put('/email/signature', [EmailSignatureController::class, 'update'])->middleware('throttle:30,1,email-signature');
         Route::get('/conversations/{id}', [ConversationController::class, 'show']);
         Route::get('/conversations/{id}/variables', [ConversationController::class, 'variables']);
         Route::get('/conversations/{id}/participants', [ConversationController::class, 'participants']);

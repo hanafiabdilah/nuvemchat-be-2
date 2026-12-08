@@ -13,11 +13,13 @@ use App\Http\Resources\BroadcastRecipientResource;
 use App\Http\Resources\BroadcastResource;
 use App\Models\Broadcast;
 use App\Models\Connection;
+use App\Models\GalleryAsset;
 use App\Models\Conversation;
 use App\Services\Broadcast\BroadcastService;
 use App\Services\Crm\CrmBulk;
 use App\Services\Crm\CustomerFilter;
 use App\Services\Email\EmailHtml;
+use App\Services\Message\Handlers\EmailHandler;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
@@ -401,6 +403,8 @@ class BroadcastController extends Controller
                 || ($contentType === ContentType::Email->value && ! $request->filled('payload.html'))
             ), 'nullable', 'string'],
             'payload.html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            'payload.gallery_attachments' => ['nullable', 'array', 'max:'.EmailHandler::MAX_GALLERY_ATTACHMENTS],
+            'payload.gallery_attachments.*' => ['integer'],
             'payload.subject' => [Rule::requiredIf($contentType === ContentType::Email->value), 'string', 'max:255'],
 
             'payload.media_type' => [Rule::requiredIf($contentType === ContentType::Media->value), Rule::in(['image', 'video', 'document', 'audio'])],
@@ -428,9 +432,18 @@ class BroadcastController extends Controller
     private function withEmailHtml(array $data): array
     {
         $html = $data['payload']['html'] ?? null;
-        unset($data['payload']['html']);
+        $gallery = $data['payload']['gallery_attachments'] ?? [];
+        unset($data['payload']['html'], $data['payload']['gallery_attachments']);
 
-        if ($data['content_type'] !== ContentType::Email->value || ! is_string($html) || $html === '') {
+        if ($data['content_type'] !== ContentType::Email->value) {
+            return $data;
+        }
+
+        if ($gallery !== []) {
+            $data['payload']['gallery_attachments'] = $this->galleryAttachmentIds($gallery);
+        }
+
+        if (! is_string($html) || $html === '') {
             return $data;
         }
 
@@ -444,6 +457,44 @@ class BroadcastController extends Controller
         $data['payload']['body'] = EmailHtml::toText($clean);
 
         return $data;
+    }
+
+    /**
+     * Gallery files a campaign e-mail carries, checked once when it is saved:
+     * this workspace's, permanent, within the size every mail server accepts.
+     * Kept as ids — each mail attaches the file by reference, so five hundred
+     * recipients do not store five hundred copies.
+     *
+     * @param  array<int, int|string>  $ids
+     * @return list<int>
+     */
+    private function galleryAttachmentIds(array $ids): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $ids)));
+
+        if ($ids === []) {
+            return [];
+        }
+
+        $assets = GalleryAsset::query()
+            ->forTenant(request()->user()->tenant_id)
+            ->permanent()
+            ->whereIn('id', $ids)
+            ->get(['id', 'size_bytes']);
+
+        if ($assets->count() !== count($ids)) {
+            throw ValidationException::withMessages([
+                'gallery_attachments' => 'Um dos arquivos da galeria não está mais disponível. Remova-o e tente de novo.',
+            ]);
+        }
+
+        if ($assets->sum('size_bytes') > EmailHandler::MAX_GALLERY_BYTES) {
+            throw ValidationException::withMessages([
+                'gallery_attachments' => 'Os arquivos da galeria passam de 25 MB juntos, o limite da maioria dos servidores de e-mail.',
+            ]);
+        }
+
+        return $ids;
     }
 
     /**
@@ -467,6 +518,8 @@ class BroadcastController extends Controller
             'name' => ['nullable', 'string', 'max:255'],
             'subject' => ['required', 'string', 'max:255'],
             'html' => ['required', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            'gallery_attachments' => ['nullable', 'array', 'max:'.EmailHandler::MAX_GALLERY_ATTACHMENTS],
+            'gallery_attachments.*' => ['integer'],
             'rate_per_minute' => ['nullable', 'integer', 'min:1'],
             'ids' => ['required_without:filters', 'array', 'max:'.CrmBulk::MAX_IDS],
             'ids.*' => ['integer'],
@@ -513,8 +566,9 @@ class BroadcastController extends Controller
         }
 
         $subject = trim($data['subject']);
+        $gallery = $this->galleryAttachmentIds($data['gallery_attachments'] ?? []);
 
-        $broadcast = DB::transaction(function () use ($data, $connection, $user, $subject, $html, $recipients) {
+        $broadcast = DB::transaction(function () use ($data, $connection, $user, $subject, $html, $recipients, $gallery) {
             $broadcast = Broadcast::create([
                 'tenant_id' => $connection->tenant_id,
                 'connection_id' => $connection->id,
@@ -522,7 +576,12 @@ class BroadcastController extends Controller
                 'name' => trim((string) ($data['name'] ?? '')) ?: mb_substr('E-mail: '.$subject, 0, 255),
                 'status' => Status::Draft,
                 'content_type' => ContentType::Email,
-                'payload' => ['subject' => $subject, 'body' => EmailHtml::toText($html), 'html' => $html],
+                'payload' => array_filter([
+                    'subject' => $subject,
+                    'body' => EmailHtml::toText($html),
+                    'html' => $html,
+                    'gallery_attachments' => $gallery,
+                ], fn ($value) => $value !== []),
                 'rate_per_minute' => $data['rate_per_minute'] ?? $connection->channel->broadcastDefaultRatePerMinute(),
             ]);
 

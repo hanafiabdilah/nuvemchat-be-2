@@ -156,7 +156,11 @@ test('a composed HTML e-mail leaves with both parts and keeps its HTML for the t
         ->and($message['meta']['email']['has_html'])->toBeTrue();
 
     $path = Conversation::find($response->json('data.id'))->messages()->first()->meta['email']['html_path'];
-    expect(MediaStorage::disk()->get($path))->toContain('<strong>Maya</strong>');
+    // The dashboard's reader drops the <head>, so the kept copy repeats the
+    // paragraph rule inside the body; the mail itself does not carry it.
+    expect(MediaStorage::disk()->get($path))->toContain('<strong>Maya</strong>')
+        ->toContain('<div class="pingly-mail"><style>.pingly-mail p{margin:0}')
+        ->and($sent->getHtmlBody())->not->toContain('pingly-mail');
 
     // The contact is named after the person, not after the address.
     expect(Contact::where('external_id', 'maya@example.com')->value('name'))->toBe('Maya Lestari');

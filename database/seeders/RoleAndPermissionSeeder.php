@@ -194,6 +194,10 @@ class RoleAndPermissionSeeder extends Seeder
             'gallery.view',
             'gallery.manage',
 
+            // The workspace's shared e-mail templates. Using them needs nothing;
+            // `manage` writes the words every agent sends in the business's name.
+            'email-templates.manage',
+
             // External apps: payment gateways and pixels. `view` lists them and
             // the payments flows took; `manage` pastes the keys that move the
             // workspace's money, which is why editing a flow does not imply it.

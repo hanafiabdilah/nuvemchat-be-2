@@ -6,7 +6,9 @@ use App\Enums\Message\MessageType;
 use App\Enums\Message\SenderType;
 use App\Exceptions\ConnectionException;
 use App\Models\Conversation;
+use App\Models\GalleryAsset;
 use App\Models\Message;
+use App\Services\Broadcast\VariableResolver;
 use App\Services\Email\EmailHtml;
 use App\Services\Email\EmailInboxClientFactory;
 use App\Services\Email\EmailSmtpTransportFactory;
@@ -30,6 +32,12 @@ use Symfony\Component\Mime\Part\DataPart;
 
 class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
 {
+    /** Gallery files one mail may carry (a template's presentation, a price list). */
+    public const MAX_GALLERY_ATTACHMENTS = 10;
+
+    /** Their combined size. Most mail servers refuse a message past ~25 MB. */
+    public const MAX_GALLERY_BYTES = 25 * 1024 * 1024;
+
     public function getMessageId(array $payload): string
     {
         return $payload['message_id'];
@@ -46,10 +54,12 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
     {
         // E-mail reply may carry text and/or multiple file attachments.
         validator($data, [
-            'message' => ['required_without_all:attachments,html', 'nullable', 'string'],
+            'message' => ['required_without_all:attachments,html,gallery_attachments', 'nullable', 'string'],
             'html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
             'attachments' => ['nullable', 'array', 'max:20'],
             'attachments.*' => ['file', 'max:25600'],
+            'gallery_attachments' => ['nullable', 'array', 'max:'.self::MAX_GALLERY_ATTACHMENTS],
+            'gallery_attachments.*' => ['integer'],
             'replied_message_id' => 'nullable|integer|exists:messages,id',
         ])->validate();
 
@@ -128,18 +138,26 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
      * ignored: the plain-text part is derived from the HTML, so the two parts
      * of one mail never say different things.
      *
+     * Template tokens ({{contact.first_name}}…) are filled for the recipient
+     * here, so a template works the same in the composer as in a campaign.
+     * Gallery files ($galleryAttachmentIds) are attached by reference: the
+     * message points at the asset instead of storing its own copy.
+     *
      * @param array<int, UploadedFile> $attachments
+     * @param array<int, int|string> $galleryAttachmentIds
      */
-    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = [], ?string $html = null): Message
+    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = [], ?string $html = null, array $galleryAttachmentIds = []): Message
     {
         $connection = $conversation->connection;
         $credentials = $this->credentials($connection->credentials ?? []);
         $password = $this->decryptPassword($credentials);
         $recipient = $this->recipientEmail($conversation);
+        $gallery = $this->galleryAttachments($conversation, $galleryAttachmentIds);
+        $personName = (string) ($conversation->contact?->name ?? '');
 
-        $html = EmailHtml::sanitize($html);
-        $newText = $html !== null ? EmailHtml::toText($html) : trim($body);
-        $subject = trim($subject);
+        $html = is_string($html) ? EmailHtml::sanitize(VariableResolver::fill($html, $personName, $recipient, html: true)) : null;
+        $newText = $html !== null ? EmailHtml::toText($html) : trim(VariableResolver::fill($body, $personName, $recipient));
+        $subject = trim(VariableResolver::fill($subject, $personName, $recipient));
         if ($subject === '') {
             $subject = '(no subject)';
         }
@@ -159,10 +177,11 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
 
         $files = array_values(array_filter($attachments, fn ($file) => $file instanceof UploadedFile));
         $this->attachFilesToEmail($email, $files);
+        $this->attachGalleryFiles($email, $gallery);
 
         $this->deliver($conversation, $credentials, $password, $email);
 
-        $storedAttachments = $this->storeFiles($messageId, $files);
+        $storedAttachments = [...$this->storeFiles($messageId, $files), ...$this->galleryAttachmentMeta($gallery)];
 
         $emailMeta = [
             'subject' => $subject,
@@ -174,7 +193,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             $emailMeta['attachments'] = $storedAttachments;
         }
         if ($html !== null) {
-            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::document($html));
+            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::archive($html));
         }
 
         $message = $conversation->messages()->create([
@@ -359,7 +378,10 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
 
             $name = (string) ($attachment['name'] ?? 'attachment');
             $path = $attachment['path'] ?? null;
-            $content = is_string($path) && $path !== '' ? MediaStorage::disk()->get($path) : null;
+            $content = is_string($path) && $path !== ''
+                ? MediaStorage::disk()->get($path)
+                // A Gallery file is referenced, not copied: read it where it lives.
+                : (isset($attachment['gallery_asset_id']) ? GalleryAsset::find((int) $attachment['gallery_asset_id'])?->contents() : null);
 
             if (! is_string($content)) {
                 throw ValidationException::withMessages([
@@ -460,7 +482,11 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         $recipient = $this->recipientEmail($conversation);
         $original = $this->originalMessage($conversation, $data['replied_message_id'] ?? null);
 
-        $html = EmailHtml::sanitize(is_string($data['html'] ?? null) ? $data['html'] : null);
+        $gallery = $this->galleryAttachments($conversation, (array) ($data['gallery_attachments'] ?? []));
+        $personName = (string) ($conversation->contact?->name ?? '');
+        $html = is_string($data['html'] ?? null)
+            ? EmailHtml::sanitize(VariableResolver::fill($data['html'], $personName, $recipient, html: true))
+            : null;
         $newText = $html !== null ? EmailHtml::toText($html) : trim((string) ($data['message'] ?? ''));
         $messageId = $this->generateMessageId($credentials['email']);
         $subject = $this->replySubject($original?->meta['email']['subject'] ?? null);
@@ -492,10 +518,11 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         // multi-file "attachments[]" are all attached to the same e-mail.
         $files = $this->collectAttachments($data, $attachmentField);
         $this->attachFilesToEmail($email, $files);
+        $this->attachGalleryFiles($email, $gallery);
 
         $this->deliver($conversation, $credentials, $password, $email);
 
-        $storedAttachments = $this->storeFiles($messageId, $files);
+        $storedAttachments = [...$this->storeFiles($messageId, $files), ...$this->galleryAttachmentMeta($gallery)];
 
         $emailMeta = [
             'subject' => $subject,
@@ -511,7 +538,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         // Only the new part is kept, like `body`: the quoted original is the
         // message right above this one in the thread already.
         if ($html !== null) {
-            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::document($html));
+            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::archive($html));
         }
 
         $message = $conversation->messages()->create([
@@ -725,6 +752,83 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
                 $file->getMimeType() ?: null
             );
         }
+    }
+
+    /**
+     * The Gallery files asked for, in the order asked, all of them this
+     * workspace's and permanent (a chat attachment's file is deleted on its
+     * own clock, and a template pointing at it would start failing silently).
+     *
+     * @param  array<int, int|string>  $ids
+     * @return Collection<int, GalleryAsset>
+     */
+    private function galleryAttachments(Conversation $conversation, array $ids): Collection
+    {
+        $ids = array_values(array_unique(array_map('intval', array_filter($ids, 'is_numeric'))));
+
+        if ($ids === []) {
+            return collect();
+        }
+
+        if (count($ids) > self::MAX_GALLERY_ATTACHMENTS) {
+            throw ValidationException::withMessages([
+                'gallery_attachments' => 'Escolha no máximo '.self::MAX_GALLERY_ATTACHMENTS.' arquivos da galeria.',
+            ]);
+        }
+
+        $assets = GalleryAsset::query()
+            ->forTenant((int) $conversation->connection->tenant_id)
+            ->permanent()
+            ->whereIn('id', $ids)
+            ->get()
+            ->keyBy('id');
+
+        if ($assets->count() !== count($ids)) {
+            throw ValidationException::withMessages([
+                'gallery_attachments' => 'Um dos arquivos da galeria não está mais disponível. Remova-o e tente de novo.',
+            ]);
+        }
+
+        if ($assets->sum('size_bytes') > self::MAX_GALLERY_BYTES) {
+            throw ValidationException::withMessages([
+                'gallery_attachments' => 'Os arquivos da galeria passam de 25 MB juntos, o limite da maioria dos servidores de e-mail.',
+            ]);
+        }
+
+        return collect($ids)->map(fn (int $id) => $assets[$id])->values();
+    }
+
+    /** @param  Collection<int, GalleryAsset>  $assets */
+    private function attachGalleryFiles(Email $email, Collection $assets): void
+    {
+        foreach ($assets as $asset) {
+            $contents = $asset->contents();
+
+            if ($contents === null) {
+                throw ValidationException::withMessages([
+                    'gallery_attachments' => "O arquivo \"{$asset->downloadName()}\" não está mais na galeria.",
+                ]);
+            }
+
+            $email->attach($contents, $asset->downloadName(), $asset->mime_type ?: null);
+        }
+    }
+
+    /**
+     * meta.email.attachments entries for Gallery files: no `path` of our own,
+     * the asset id instead — MessageResource links to the asset.
+     *
+     * @param  Collection<int, GalleryAsset>  $assets
+     * @return array<int, array<string, mixed>>
+     */
+    private function galleryAttachmentMeta(Collection $assets): array
+    {
+        return $assets->map(fn (GalleryAsset $asset) => [
+            'name' => $asset->downloadName(),
+            'content_type' => $asset->mime_type,
+            'size' => (int) $asset->size_bytes,
+            'gallery_asset_id' => $asset->id,
+        ])->all();
     }
 
     /**

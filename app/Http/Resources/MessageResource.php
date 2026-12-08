@@ -447,9 +447,24 @@ class MessageResource extends JsonResource
         // URL. Skipped for the conversation-list preview (withoutAttachmentUrl) to
         // avoid signing URLs for rows the user never opens.
         if (! $this->withoutAttachmentUrl && ! empty($email['attachments']) && is_array($email['attachments'])) {
-            $email['attachments'] = array_map(function ($attachment) {
+            // A Gallery file sent from a template has no copy of its own: it
+            // links to the asset, whose URL does not expire (and is null once
+            // somebody deletes the file from the gallery).
+            $galleryIds = array_filter(array_map(
+                fn ($attachment) => is_array($attachment) && empty($attachment['path']) ? ($attachment['gallery_asset_id'] ?? null) : null,
+                $email['attachments'],
+            ));
+            $gallery = $galleryIds === [] ? collect() : \App\Models\GalleryAsset::query()
+                ->whereIn('id', $galleryIds)
+                ->where('tenant_id', $this->conversation?->connection?->tenant_id)
+                ->get()
+                ->keyBy('id');
+
+            $email['attachments'] = array_map(function ($attachment) use ($gallery) {
                 $path = $attachment['path'] ?? null;
-                $attachment['url'] = $path ? $this->resolveAttachmentUrl($path) : null;
+                $attachment['url'] = $path
+                    ? $this->resolveAttachmentUrl($path)
+                    : (isset($attachment['gallery_asset_id']) ? $gallery->get((int) $attachment['gallery_asset_id'])?->publicUrl() : null);
 
                 return $attachment;
             }, $email['attachments']);
