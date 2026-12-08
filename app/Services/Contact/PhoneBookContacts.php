@@ -103,6 +103,64 @@ final class PhoneBookContacts
     }
 
     /**
+     * What save() would do with this entry, without writing anything — the
+     * import preview. Same lookup, same name rules; save() checks them again
+     * when the row is confirmed, so a preview that went stale never wins.
+     *
+     * @return array{action: string, reason: ?string, phone: ?string, lid: ?string, name: ?string,
+     *               contact_id: ?int, name_before: ?string, customer_before: ?string, customer_after: ?string}
+     *         action: create | rename | same (no visible change) | locked | ignored
+     */
+    public function plan(Connection $connection, ?string $phone, ?string $lid, ?string $name): array
+    {
+        $name = self::usableName($name);
+        $phone = self::usablePhone($phone);
+        $lid = $lid !== null && str_ends_with($lid, '@lid') ? $lid : null;
+
+        $row = [
+            'action' => 'ignored', 'reason' => null, 'phone' => $phone, 'lid' => $lid, 'name' => $name,
+            'contact_id' => null, 'name_before' => null, 'customer_before' => null, 'customer_after' => null,
+        ];
+
+        if ($name === null) {
+            return ['reason' => 'no_name'] + $row;
+        }
+
+        if ($phone === null && $lid === null) {
+            return ['reason' => 'not_person'] + $row;
+        }
+
+        $contact = $this->find($connection, $phone, $lid);
+
+        if (! $contact) {
+            return $phone === null
+                ? ['reason' => 'unknown_lid'] + $row
+                : ['action' => 'create'] + $row;
+        }
+
+        $row['contact_id'] = $contact->id;
+        $row['name_before'] = (string) $contact->name;
+        // An existing contact keeps its own number; show that one.
+        $row['phone'] = ctype_digit((string) $contact->external_id) ? (string) $contact->external_id : $phone;
+
+        if (! $contact->mayTakeNameFrom(Contact::NAME_SOURCE_PHONEBOOK)) {
+            return ['action' => 'locked'] + $row;
+        }
+
+        if ((string) $contact->name === $name) {
+            return ['action' => 'same'] + $row;
+        }
+
+        $customer = $contact->customer;
+        if ($customer && $customer->name !== $name && self::customerNameIsAutomatic($customer, $contact, (string) $contact->name)) {
+            $row['customer_before'] = (string) $customer->name;
+            $row['customer_after'] = $name;
+        }
+
+        return ['action' => 'rename'] + $row;
+    }
+
+    /**
      * The contact this entry is, in this workspace: the number as given, then
      * its other spelling, then the `@lid` alias.
      */

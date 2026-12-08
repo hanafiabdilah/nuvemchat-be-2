@@ -1123,6 +1123,8 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
     Route::post('/connections/{id}/history-import/rerun', [ConnectionController::class, 'rerunHistoryImport'])->middleware(['permission:connections.connect', 'throttle:6,1']);
     // Throttle with its own prefix: the bare `throttle:6,1` above shares one
     // counter per user with every route that spells it the same way.
+    Route::post('/connections/{id}/phone-contacts/preview', [ConnectionController::class, 'startPhoneContactsPreview'])->middleware(['permission:connections.connect', 'throttle:6,1,phone-contacts-preview']);
+    Route::get('/connections/{id}/phone-contacts/preview', [ConnectionController::class, 'phoneContactsPreview'])->middleware(['permission:connections.connect', 'throttle:60,1,phone-contacts-preview-read']);
     Route::post('/connections/{id}/phone-contacts/import', [ConnectionController::class, 'importPhoneContacts'])->middleware(['permission:connections.connect', 'throttle:6,1,phone-contacts-import']);
     Route::put('/connections/{id}/ai-suggest', [ConnectionController::class, 'updateAiSuggest'])->middleware(['feature:ai_agent_hub', 'permission:connections.update']);
 

@@ -979,44 +979,145 @@ class ConnectionController extends Controller
     }
 
     /**
-     * Bring the address book of the phone an API Way connection runs on into
-     * the contacts, with the names the seller gave them. `create_missing`
-     * false only renames contacts that already exist (a seller's phone holds
-     * family and friends). Safe to repeat: nothing is ever duplicated.
+     * "Import phone contacts", step 1: read the phone's address book and work
+     * out what an import would do. Nothing is saved; the dashboard polls
+     * phoneContactsPreview() and shows the result before anyone confirms.
+     */
+    public function startPhoneContactsPreview(int $id, Request $request)
+    {
+        $connection = $this->phoneContactsConnection($id, $request);
+
+        if (\App\Jobs\ImportPhoneContacts::isRunning($connection)) {
+            return $this->contactsImportRunning();
+        }
+
+        if (\App\Services\Contact\PhoneContactsPreview::begin($connection->id)) {
+            \App\Jobs\PreviewPhoneContacts::dispatch($connection->id);
+        }
+
+        return response()->json(['data' => $this->previewPayload($connection->id)], 202);
+    }
+
+    /** "Import phone contacts", the preview: what would be created and renamed. */
+    public function phoneContactsPreview(int $id, Request $request)
+    {
+        $connection = $this->phoneContactsConnection($id, $request);
+
+        return response()->json(['data' => $this->previewPayload($connection->id)]);
+    }
+
+    /**
+     * "Import phone contacts", step 2: save the rows of the preview someone
+     * confirmed. `skip` names the rows they unticked; everything else on the
+     * preview is saved, after the rules are checked again.
      */
     public function importPhoneContacts(int $id, Request $request)
     {
         $validated = $request->validate([
-            'create_missing' => ['required', 'boolean'],
+            'token' => ['required', 'string', 'max:64'],
+            'skip' => ['sometimes', 'array', 'max:50000'],
+            'skip.*' => ['string', 'max:64'],
         ]);
 
-        $connection = $request->user()->tenant->connections()->findOrFail($id);
+        $connection = $this->phoneContactsConnection($id, $request);
+        $preview = \App\Services\Contact\PhoneContactsPreview::get($connection->id);
 
-        if ($connection->channel !== Channel::WhatsappApiway) {
+        if (($preview['status'] ?? null) !== 'ready' || ! hash_equals((string) ($preview['token'] ?? ''), $validated['token'])) {
             return response()->json([
-                'message' => 'Importing phone contacts is only available on WhatsApp API Way connections.',
-                'code' => 'channel_not_supported',
+                'message' => 'This preview has expired. Open the import again to see the current contacts.',
+                'code' => 'contacts_preview_expired',
+            ], 410);
+        }
+
+        $skip = array_flip($validated['skip'] ?? []);
+        $confirmed = array_values(array_filter(
+            $preview['rows'] ?? [],
+            fn (array $row) => ! isset($skip[$row['key']]),
+        ));
+
+        if ($confirmed === []) {
+            return response()->json([
+                'message' => 'Select at least one contact to import.',
+                'code' => 'nothing_selected',
             ], 422);
         }
 
-        if ($connection->status !== ConnectionStatus::Active || empty($connection->credentials['instance_id'])) {
-            return response()->json([
-                'message' => 'Connect this number before importing its contacts.',
-                'code' => 'connection_inactive',
-            ], 422);
+        $rows = array_merge(
+            array_map(fn (array $row) => [
+                'action' => $row['action'], 'phone' => $row['phone'], 'lid' => $row['lid'], 'name' => $row['name'],
+            ], $confirmed),
+            array_map(fn (array $row) => ['action' => 'same'] + $row, $preview['same'] ?? []),
+        );
+
+        if (! \App\Jobs\ImportPhoneContacts::start($connection, $rows, count($confirmed))) {
+            return $this->contactsImportRunning();
         }
 
-        if (! \App\Jobs\ImportPhoneContacts::start($connection, (bool) $validated['create_missing'])) {
-            return response()->json([
-                'message' => 'A contact import is already running for this connection.',
-                'code' => 'contacts_import_running',
-            ], 409);
-        }
+        \App\Services\Contact\PhoneContactsPreview::forget($connection->id);
 
         return response()->json([
             'message' => 'Contact import started',
             'data' => $connection->fresh()->toResource(ConnectionResource::class),
         ], 200);
+    }
+
+    private function phoneContactsConnection(int $id, Request $request): Connection
+    {
+        $connection = $request->user()->tenant->connections()->findOrFail($id);
+
+        if ($connection->channel !== Channel::WhatsappApiway) {
+            throw new \Illuminate\Http\Exceptions\HttpResponseException(response()->json([
+                'message' => 'Importing phone contacts is only available on WhatsApp API Way connections.',
+                'code' => 'channel_not_supported',
+            ], 422));
+        }
+
+        if ($connection->status !== ConnectionStatus::Active || empty($connection->credentials['instance_id'])) {
+            throw new \Illuminate\Http\Exceptions\HttpResponseException(response()->json([
+                'message' => 'Connect this number before importing its contacts.',
+                'code' => 'connection_inactive',
+            ], 422));
+        }
+
+        return $connection;
+    }
+
+    private function contactsImportRunning()
+    {
+        return response()->json([
+            'message' => 'A contact import is already running for this connection.',
+            'code' => 'contacts_import_running',
+        ], 409);
+    }
+
+    /** The preview as the dashboard reads it: no internal-only rows. */
+    private function previewPayload(int $connectionId): array
+    {
+        $preview = \App\Services\Contact\PhoneContactsPreview::get($connectionId);
+
+        if (! $preview) {
+            return ['status' => 'none'];
+        }
+
+        if (($preview['status'] ?? null) !== 'ready') {
+            return ['status' => $preview['status'] ?? 'none'];
+        }
+
+        return [
+            'status' => 'ready',
+            'token' => $preview['token'],
+            'expires_at' => $preview['expires_at'],
+            'counts' => $preview['counts'],
+            'rows' => array_map(fn (array $row) => [
+                'key' => $row['key'],
+                'action' => $row['action'],
+                'phone' => $row['phone'],
+                'name' => $row['name'],
+                'name_before' => $row['name_before'],
+                'customer_before' => $row['customer_before'],
+                'customer_after' => $row['customer_after'],
+            ], $preview['rows']),
+        ];
     }
 
     /**

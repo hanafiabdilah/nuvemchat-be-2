@@ -233,14 +233,14 @@ function fakeFetchContacts(array $data, int $status = 200): void
     Http::fake(['core.test/v1/contacts/fetch-contacts*' => Http::response(['success' => true, 'data' => $data], $status)]);
 }
 
-function phoneBookImportConnection(bool $createMissing = true): Connection
+/** Owner of the connection's workspace, signed in, no middleware in the way. */
+function phoneBookOwner($test, Connection $connection): User
 {
-    $connection = phoneBookConnection();
-    $credentials = $connection->credentials;
-    $credentials['contacts_import'] = ['status' => 'queued', 'create_missing' => $createMissing];
-    $connection->update(['credentials' => $credentials]);
+    $test->withoutMiddleware();
+    $owner = User::findOrFail($connection->tenant->user_id);
+    $test->actingAs($owner);
 
-    return $connection;
+    return $owner;
 }
 
 function bookEntry(?string $fullName, string $push = '', ?string $firstName = ''): array
@@ -248,83 +248,168 @@ function bookEntry(?string $fullName, string $push = '', ?string $firstName = ''
     return ['BusinessName' => '', 'FirstName' => $firstName, 'Found' => true, 'FullName' => (string) $fullName, 'PushName' => $push, 'RedactedPhone' => ''];
 }
 
-it('imports the address book without duplicating anyone, and changes nothing the second time', function () {
-    $connection = phoneBookImportConnection();
+/** Build the preview (the queue is sync here) and read it back. */
+function previewPhoneBook($test, Connection $connection): array
+{
+    $test->postJson("/api/connections/{$connection->id}/phone-contacts/preview")->assertStatus(202);
+
+    return $test->getJson("/api/connections/{$connection->id}/phone-contacts/preview")->assertOk()->json('data');
+}
+
+it('shows what an import would do and saves nothing until it is confirmed', function () {
+    $connection = phoneBookConnection();
+    phoneBookOwner($this, $connection);
+
     $existing = Contact::createFromExternalData($connection, '555499990001', 'Mari', '555499990001');
     $locked = Contact::createFromExternalData($connection, '5554977776666', 'Zé', '5554977776666');
     $locked->update(['name' => 'José (VIP)', 'name_locked' => true]);
+    $same = Contact::createFromExternalData($connection, '5554955554444', 'Ana Souza', '5554955554444');
 
     fakeFetchContacts([
         '5554999990001@s.whatsapp.net' => bookEntry('Maria Silva'),         // other spelling → rename
-        '5554977776666@s.whatsapp.net' => bookEntry('Zé da Padaria'),       // manual → unchanged
-        '5511912345678@s.whatsapp.net' => bookEntry('Carlos Novo'),         // new → created
-        '5511900001111@s.whatsapp.net' => bookEntry('', 'Só PushName'),     // not in the book → ignored
-        '888888888888888@lid' => bookEntry('Ninguém'),                      // unknown lid → ignored
-        '120363000000000000@g.us' => bookEntry('Grupo'),                    // group → ignored
+        '5554977776666@s.whatsapp.net' => bookEntry('Zé da Padaria'),       // manual → locked
+        '5554955554444@s.whatsapp.net' => bookEntry('Ana Souza'),           // same name
+        '5511912345678@s.whatsapp.net' => bookEntry('Carlos Novo'),         // new
+        '5511933334444@s.whatsapp.net' => bookEntry('Mãe'),                 // new, will be unticked
+        '5511900001111@s.whatsapp.net' => bookEntry('', 'Só PushName'),     // not in the book
+        '888888888888888@lid' => bookEntry('Ninguém'),                      // unknown lid
+        '120363000000000000@g.us' => bookEntry('Grupo'),                    // group
     ]);
 
-    (new ImportPhoneContacts($connection->id))->handle(app(\App\Services\Contact\PhoneBookContacts::class));
+    $preview = previewPhoneBook($this, $connection);
 
-    $state = $connection->fresh()->credentials['contacts_import'];
-    expect($state)->toMatchArray(['status' => 'done', 'created' => 1, 'updated' => 1, 'unchanged' => 1, 'ignored' => 3])
+    expect($preview['status'])->toBe('ready')
+        ->and($preview['counts'])->toMatchArray(['create' => 2, 'rename' => 1, 'same' => 1, 'locked' => 1, 'ignored' => 3])
+        ->and(collect($preview['rows'])->pluck('name')->all())->toBe(['Carlos Novo', 'Mãe', 'Maria Silva']);
+
+    $rename = collect($preview['rows'])->firstWhere('action', 'rename');
+    expect($rename)->toMatchArray([
+        'phone' => '555499990001',
+        'name_before' => 'Mari',
+        'name' => 'Maria Silva',
+        'customer_before' => 'Mari',
+        'customer_after' => 'Maria Silva',
+    ]);
+
+    // Nothing written by the preview.
+    expect($existing->fresh()->name)->toBe('Mari')
+        ->and(Contact::where('external_id', '5511912345678')->exists())->toBeFalse()
+        ->and($same->fresh()->name_source)->toBeNull();
+
+    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", [
+        'token' => $preview['token'],
+        'skip' => ['5511933334444'],
+    ])->assertOk();
+
+    expect($connection->fresh()->credentials['contacts_import'])->toMatchArray(['status' => 'done', 'selected' => 2, 'created' => 1, 'updated' => 1, 'unchanged' => 0])
         ->and($existing->fresh()->name)->toBe('Maria Silva')
+        ->and($existing->fresh()->customer->name)->toBe('Maria Silva')
         ->and($locked->fresh()->name)->toBe('José (VIP)')
         ->and(Contact::where('external_id', '5511912345678')->value('name'))->toBe('Carlos Novo')
-        ->and(Contact::where('external_id', '5511900001111')->exists())->toBeFalse();
+        ->and(Contact::where('external_id', '5511933334444')->exists())->toBeFalse()
+        ->and(Contact::where('external_id', '5511900001111')->exists())->toBeFalse()
+        // Same name: now the address book's, so a push name cannot take it.
+        ->and($same->fresh()->name_source)->toBe(Contact::NAME_SOURCE_PHONEBOOK);
 
-    $count = Contact::count();
-    $credentials = $connection->fresh()->credentials;
-    $credentials['contacts_import']['status'] = 'queued';
-    $connection->update(['credentials' => $credentials]);
+    // The preview is spent, and a new one has nothing left but the unticked row.
+    $this->getJson("/api/connections/{$connection->id}/phone-contacts/preview")->assertJsonPath('data.status', 'none');
 
-    (new ImportPhoneContacts($connection->id))->handle(app(\App\Services\Contact\PhoneBookContacts::class));
-
-    expect(Contact::count())->toBe($count)
-        ->and($connection->fresh()->credentials['contacts_import'])->toMatchArray(['created' => 0, 'updated' => 0, 'unchanged' => 3]);
+    $again = previewPhoneBook($this, $connection);
+    expect($again['counts'])->toMatchArray(['create' => 1, 'rename' => 0])
+        ->and($again['rows'][0]['name'])->toBe('Mãe');
 });
 
-it('only renames when asked not to create contacts', function () {
-    $connection = phoneBookImportConnection(createMissing: false);
+it('lists a person once when the phone holds them under number and lid, or both spellings', function () {
+    $connection = phoneBookConnection();
+    phoneBookOwner($this, $connection);
+
+    $existing = Contact::createFromExternalData($connection, '5554999990001', 'Mari', '5554999990001');
+    $existing->update(['lid' => '123456789012345@lid']);
+
+    fakeFetchContacts([
+        '5554999990001@s.whatsapp.net' => bookEntry('Maria Silva'),
+        '123456789012345@lid' => bookEntry('Maria Silva'),
+        '5511912345678@s.whatsapp.net' => bookEntry('Carlos'),
+        '551112345678@s.whatsapp.net' => bookEntry('Carlos'),
+    ]);
+
+    $preview = previewPhoneBook($this, $connection);
+
+    expect($preview['counts'])->toMatchArray(['create' => 1, 'rename' => 1])
+        ->and($preview['rows'])->toHaveCount(2);
+});
+
+it('checks the rules again on confirmation, so a stale preview never wins', function () {
+    $connection = phoneBookConnection();
+    phoneBookOwner($this, $connection);
+
     $existing = Contact::createFromExternalData($connection, '5554999990001', 'Mari', '5554999990001');
 
     fakeFetchContacts([
         '5554999990001@s.whatsapp.net' => bookEntry('Maria Silva'),
-        '5511912345678@s.whatsapp.net' => bookEntry('Mãe'),
+        '5511912345678@s.whatsapp.net' => bookEntry('Carlos Novo'),
     ]);
 
-    (new ImportPhoneContacts($connection->id))->handle(app(\App\Services\Contact\PhoneBookContacts::class));
+    $preview = previewPhoneBook($this, $connection);
 
-    expect($existing->fresh()->name)->toBe('Maria Silva')
-        ->and(Contact::where('external_id', '5511912345678')->exists())->toBeFalse()
-        ->and($connection->fresh()->credentials['contacts_import'])->toMatchArray(['created' => 0, 'updated' => 1, 'ignored' => 1]);
+    // In between: someone types a name, and Carlos writes in under the other spelling.
+    $existing->update(['name' => 'Maria (vendedora)', 'name_locked' => true]);
+    Contact::createFromExternalData($connection, '551112345678', 'Carlos', '551112345678');
+
+    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", ['token' => $preview['token']])->assertOk();
+
+    expect($existing->fresh()->name)->toBe('Maria (vendedora)')
+        ->and(Contact::where('tenant_id', $connection->tenant_id)->count())->toBe(2)
+        ->and(Contact::where('external_id', '551112345678')->value('name'))->toBe('Carlos Novo')
+        ->and($connection->fresh()->credentials['contacts_import'])->toMatchArray(['created' => 0, 'updated' => 1, 'unchanged' => 1]);
 });
 
-it('marks the import failed when the core does not answer', function () {
-    $connection = phoneBookImportConnection();
+it('refuses an expired preview and an empty selection', function () {
+    $connection = phoneBookConnection();
+    phoneBookOwner($this, $connection);
+
+    fakeFetchContacts(['5511912345678@s.whatsapp.net' => bookEntry('Carlos Novo')]);
+
+    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", ['token' => 'nope'])
+        ->assertStatus(410)->assertJsonPath('code', 'contacts_preview_expired');
+
+    $preview = previewPhoneBook($this, $connection);
+
+    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", ['token' => 'other-token'])
+        ->assertStatus(410);
+
+    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", [
+        'token' => $preview['token'],
+        'skip' => ['5511912345678'],
+    ])->assertStatus(422)->assertJsonPath('code', 'nothing_selected');
+
+    expect(Contact::count())->toBe(0);
+});
+
+it('reports a preview that could not be read from the phone', function () {
+    $connection = phoneBookConnection();
+    phoneBookOwner($this, $connection);
     fakeFetchContacts([], 502);
 
-    (new ImportPhoneContacts($connection->id))->handle(app(\App\Services\Contact\PhoneBookContacts::class));
-
-    expect($connection->fresh()->credentials['contacts_import']['status'])->toBe('failed');
+    expect(previewPhoneBook($this, $connection)['status'])->toBe('failed');
 });
 
-it('starts the import from the dashboard, once at a time', function () {
-    Queue::fake();
-    $this->withoutMiddleware();
-
+it('refuses inactive connections and a second import while one runs', function () {
     $connection = phoneBookConnection();
-    $owner = User::findOrFail($connection->tenant->user_id);
+    phoneBookOwner($this, $connection);
 
-    $this->actingAs($owner)
-        ->postJson("/api/connections/{$connection->id}/phone-contacts/import", ['create_missing' => false])
-        ->assertOk();
+    fakeFetchContacts(['5511912345678@s.whatsapp.net' => bookEntry('Carlos Novo')]);
+    $preview = previewPhoneBook($this, $connection);
 
-    expect($connection->fresh()->credentials['contacts_import'])->toMatchArray(['status' => 'queued', 'create_missing' => false]);
+    Queue::fake();
+    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", ['token' => $preview['token']])->assertOk();
     Queue::assertPushed(ImportPhoneContacts::class);
+    expect($connection->fresh()->credentials['contacts_import']['status'])->toBe('queued');
 
-    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", ['create_missing' => true])->assertStatus(409);
+    $this->postJson("/api/connections/{$connection->id}/phone-contacts/preview")
+        ->assertStatus(409)->assertJsonPath('code', 'contacts_import_running');
 
     $connection->update(['status' => ConnectionStatus::Inactive]);
-    $this->postJson("/api/connections/{$connection->id}/phone-contacts/import", ['create_missing' => true])
+    $this->getJson("/api/connections/{$connection->id}/phone-contacts/preview")
         ->assertStatus(422)->assertJsonPath('code', 'connection_inactive');
 });
