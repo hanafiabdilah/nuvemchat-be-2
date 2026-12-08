@@ -35,6 +35,7 @@ return [
     ],
 
     'custom_fields' => [
+        'invalid_filter' => 'Este filtro de campo não é válido para este campo.',
         'not_found' => 'Campo não encontrado.',
         'unknown' => 'Não existe um campo chamado ":key".',
         'invalid' => 'O valor de :field não cabe no campo.',

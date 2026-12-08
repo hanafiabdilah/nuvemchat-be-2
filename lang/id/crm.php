@@ -35,6 +35,7 @@ return [
     ],
 
     'custom_fields' => [
+        'invalid_filter' => 'Filter kolom ini tidak sesuai dengan kolomnya.',
         'not_found' => 'Field tidak ditemukan.',
         'unknown' => 'Tidak ada field bernama ":key".',
         'invalid' => 'Nilai :field tidak sesuai dengan jenis field-nya.',

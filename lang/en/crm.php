@@ -35,6 +35,7 @@ return [
     ],
 
     'custom_fields' => [
+        'invalid_filter' => 'This field filter does not fit the field.',
         'not_found' => 'Field not found.',
         'unknown' => 'There is no field called ":key".',
         'invalid' => 'The value of :field does not fit the field.',

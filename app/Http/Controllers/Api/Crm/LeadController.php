@@ -8,6 +8,7 @@ use App\Http\Resources\Crm\CrmPresenter;
 use App\Models\CrmActivity;
 use App\Models\CrmTask;
 use App\Models\Lead;
+use App\Services\Crm\CustomFieldFilter;
 use App\Services\Crm\CustomFields;
 use App\Services\Crm\NextTasks;
 use App\Services\Crm\LeadService;
@@ -34,11 +35,15 @@ class LeadController extends Controller
             // A group id, or `none` for leads outside every group.
             'group' => ['nullable', 'string', 'max:20'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+            // The workspace's own fields: the lead's, and the person's it is
+            // linked to (both are columns of this list). See CustomFieldFilter.
+            ...CustomFieldFilter::rules('custom'),
+            ...CustomFieldFilter::rules('customer_custom'),
         ]);
 
         $user = $request->user();
 
-        $page = Lead::query()
+        $page = CustomFieldFilter::applyToLeads(Lead::query(), $user->tenant_id, $data['custom'] ?? [], $data['customer_custom'] ?? [])
             ->visibleTo($user)
             // The customer's own e-mail, phone and fields come too: the list can
             // show them as columns next to the lead's.

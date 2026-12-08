@@ -20,7 +20,8 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
  * customers in this segment" is the same set wherever it is asked for.
  *
  * Two inputs. List filters are the list page's quick filters (search,
- * status, channel, connection, tags, owner, company, a segment). Segment rules are a
+ * status, channel, connection, tags, owner, company, a segment, the
+ * workspace's own fields). Segment rules are a
  * richer rule set ({field, operator, value}, matched all or any) saved as a
  * segment. Both always start from what the reader may see
  * (Customer::visibleTo).
@@ -67,6 +68,8 @@ final class CustomerFilter
             'owner' => ['nullable', 'string', 'max:20'],
             'company_id' => ['nullable', 'integer'],
             'segment_id' => ['nullable', 'integer'],
+            // The workspace's own fields ("Cidade contém…"), see CustomFieldFilter.
+            ...CustomFieldFilter::rules(),
         ];
     }
 
@@ -108,6 +111,10 @@ final class CustomerFilter
                     default => $q->where('customers.owner_user_id', (int) $owner),
                 };
             });
+
+        if (! empty($filters['custom'])) {
+            CustomFieldFilter::apply($query, 'customers.custom_fields', CustomFieldFilter::parse($viewer->tenant_id, 'customer', $filters['custom']));
+        }
 
         if (! empty($filters['segment_id'])) {
             $segment = CrmSegment::query()->where('tenant_id', $viewer->tenant_id)->find($filters['segment_id']);

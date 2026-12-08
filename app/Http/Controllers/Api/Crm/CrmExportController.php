@@ -11,6 +11,7 @@ use App\Models\Deal;
 use App\Models\Lead;
 use App\Models\User;
 use App\Services\Billing\SubscriptionGate;
+use App\Services\Crm\CustomFieldFilter;
 use App\Services\Crm\CustomFields;
 use App\Services\Crm\CustomerFilter;
 use App\Support\CsvRow;
@@ -48,12 +49,23 @@ class CrmExportController extends Controller
             'lead_status' => ['nullable', 'array'],
             'lead_status.*' => ['string', 'max:20'],
             'lead_group' => ['nullable', 'string', 'max:20'],
+            // The lead list's field filters (its `custom` / `customer_custom`),
+            // under their own names: `custom` here is the customer list's.
+            ...CustomFieldFilter::rules('lead_custom'),
+            ...CustomFieldFilter::rules('lead_customer_custom'),
             'deal_status' => ['nullable', 'string', 'max:10'],
             'pipeline_id' => ['nullable', 'integer'],
         ]);
 
         $user = $request->user();
         $timezone = $user->tenant?->displayTimezone() ?? config('app.timezone');
+
+        // Field conditions are checked against the workspace's fields here,
+        // before the file starts streaming: a bad one must be a 422, not a CSV
+        // cut off halfway.
+        CustomFieldFilter::parse($user->tenant_id, 'customer', $data['custom'] ?? []);
+        CustomFieldFilter::parse($user->tenant_id, 'lead', $data['lead_custom'] ?? [], 'lead_custom');
+        CustomFieldFilter::parse($user->tenant_id, 'customer', $data['lead_customer_custom'] ?? [], 'lead_customer_custom');
 
         AuditLog::record('crm.export', "Exported CRM {$entity}", [
             'tenant_id' => $user->tenant_id,
@@ -149,7 +161,8 @@ class CrmExportController extends Controller
 
         $currency = $user->tenant?->currency();
 
-        Lead::query()->visibleTo($user)
+        CustomFieldFilter::applyToLeads(Lead::query(), $user->tenant_id, $data['lead_custom'] ?? [], $data['lead_customer_custom'] ?? [], 'lead_custom', 'lead_customer_custom')
+            ->visibleTo($user)
             ->when($data['ids'] ?? null, fn (Builder $q, array $ids) => $q->whereIn('crm_leads.id', $ids))
             ->when($data['lead_status'] ?? null, fn (Builder $q, array $status) => $q->whereIn('status', $status))
             ->when($data['owner'] ?? null, fn (Builder $q, string $owner) => self::owner($q, 'owner_user_id', $owner, $user))
