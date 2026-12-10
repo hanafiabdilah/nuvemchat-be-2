@@ -79,6 +79,8 @@ use App\Http\Controllers\Api\EmailTemplateController;
 use App\Http\Controllers\Api\ConversationFlowController;
 use App\Http\Controllers\Api\ConversationNoteController;
 use App\Http\Controllers\Api\Credits\CreditController;
+use App\Http\Controllers\Api\FeedSpark\FeedSparkController;
+use App\Http\Controllers\Api\Admin\AdminFeedSparkController;
 use App\Http\Controllers\Api\Crm\ActivityController as CrmActivityController;
 use App\Http\Controllers\Api\Crm\CompanyController;
 use App\Http\Controllers\Api\Crm\CrmAutomationController;
@@ -1367,6 +1369,17 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
             ->middleware('permission:billing.manage')->name('topup');
     });
 
+    // Feed Spark (partner): each person opens their own Feed Spark account
+    // with a one-time link, and credit is carried there from the workspace's
+    // prepaid balance. Opening is anyone's; spending the balance is billing.
+    Route::prefix('feed-spark')->name('feed-spark.')->group(function () {
+        Route::get('/', [FeedSparkController::class, 'show'])->name('show');
+        Route::post('/link', [FeedSparkController::class, 'link'])
+            ->middleware('throttle:20,1,feed-spark-link')->name('link');
+        Route::post('/transfers', [FeedSparkController::class, 'transfer'])
+            ->middleware(['permission:billing.manage', 'throttle:10,1,feed-spark-transfer'])->name('transfers');
+    });
+
     // Trained agents — the platform's pre-trained catalog. Under the same
     // `ai_agent_hub` feature gate as the hub itself: hiring one produces an
     // ordinary AI Hub agent, so a workspace that cannot run agents has nothing
@@ -1535,6 +1548,8 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
             Route::get('/numbers/test', [AdminNumbersController::class, 'test']);
             Route::get('/numbers/webhook', [AdminNumbersController::class, 'webhook']);
             Route::post('/numbers/webhook', [AdminNumbersController::class, 'registerWebhook']);
+            // Feed Spark partner key: proves it with a read Feed Spark answers for anyone.
+            Route::get('/feed-spark/test', [AdminFeedSparkController::class, 'test']);
             // Prospecting: proves the CNPJá key works.
             Route::get('/prospecting/test', [AdminProspectingController::class, 'test']);
 

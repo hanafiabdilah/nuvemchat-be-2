@@ -107,6 +107,9 @@ class UserController extends Controller
             // Meta Ads metrics (config meta_ads.enabled). Off, the Integrations
             // card reads "coming soon" and nothing else about it shows.
             'meta_ads' => \App\Services\MetaAds\MetaAdsService::enabled(),
+            // Feed Spark partner key saved in the Back Office. Without it the
+            // Feed Spark page stays out of the menu.
+            'feed_spark' => \App\Services\FeedSpark\FeedSparkConfig::configured(),
             // Prospecting (config prospecting.enabled). Off, the CRM tab stays
             // hidden even for plans that include the feature.
             'prospecting' => \App\Services\Prospecting\ProspectingConfig::enabled(),

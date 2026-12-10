@@ -14,6 +14,7 @@ use App\Services\Connection\Meta\FacebookConfig;
 use App\Services\Connection\Meta\InstagramConfig;
 use App\Services\Connection\Proxy\ApiwayConfig;
 use App\Services\Connection\TikTok\TikTokConfig;
+use App\Services\FeedSpark\FeedSparkConfig;
 use App\Services\Notification\NotificationConfig;
 use App\Services\Notification\NotificationProviderFactory;
 use App\Services\VirtualNumbers\ApiwayNumbersConfig;
@@ -87,6 +88,15 @@ class AdminSettingsController extends Controller
                     // expose the quota, and CnpjaUsage measures against these.
                     'cnpja_monthly_quota' => ProspectingConfig::cnpjaMonthlyQuota(),
                     'cnpja_renewal_day' => ProspectingConfig::cnpjaRenewalDay(),
+                ],
+                // Feed Spark partner: the key that opens Feed Spark for each
+                // person and carries their credit there, plus the recharge page
+                // address the Feed Spark team needs from us (read-only).
+                'feed_spark' => [
+                    'base_url' => FeedSparkConfig::baseUrl(),
+                    'api_key_set' => FeedSparkConfig::configured(),
+                    'api_key_preview' => $this->mask(FeedSparkConfig::apiKey()),
+                    'recharge_url' => FeedSparkConfig::rechargeUrl(),
                 ],
                 // Legacy alias kept so a Back Office build from before the API Way
                 // rebrand keeps rendering this section. Drop once all clients update.
@@ -234,6 +244,11 @@ class AdminSettingsController extends Controller
             'proxyhub.partner_base_url' => ['nullable', 'url', 'max:255'],
             'proxyhub.partner_token' => ['nullable', 'string', 'max:512'],
 
+            'feed_spark' => ['sometimes', 'array'],
+            'feed_spark.base_url' => ['sometimes', 'nullable', 'url', 'max:255'],
+            'feed_spark.api_key' => ['nullable', 'string', 'max:512'],
+            'feed_spark.clear_api_key' => ['sometimes', 'boolean'],
+
             'prospecting' => ['sometimes', 'array'],
             'prospecting.cnpja_api_key' => ['nullable', 'string', 'max:512'],
             'prospecting.price_cents' => ['sometimes', 'integer', 'min:0', 'max:100000'],
@@ -348,6 +363,23 @@ class AdminSettingsController extends Controller
             }
             if (! empty($apiway['partner_token'])) {
                 Setting::set(ApiwayConfig::KEY_PARTNER_TOKEN, $apiway['partner_token']);
+            }
+        }
+
+        if ($request->has('feed_spark')) {
+            $fs = $validated['feed_spark'];
+
+            if (array_key_exists('base_url', $fs)) {
+                // Empty = back to Feed Spark's production address.
+                Setting::set(FeedSparkConfig::KEY_BASE_URL, $fs['base_url'] ? rtrim($fs['base_url'], '/') : '');
+            }
+
+            // Secret: only replaced when a new value is supplied, so saving the
+            // base URL alone cannot wipe the key.
+            if (! empty($fs['api_key'])) {
+                Setting::set(FeedSparkConfig::KEY_API_KEY, trim((string) $fs['api_key']));
+            } elseif (! empty($fs['clear_api_key'])) {
+                Setting::set(FeedSparkConfig::KEY_API_KEY, '');
             }
         }
 

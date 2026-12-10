@@ -234,6 +234,16 @@ Schedule::command('numbers:sync')
     ->hourlyAt(35)
     ->onFailure(fn () => logger()->error('Virtual number sync failed'));
 
+// --- Feed Spark ----------------------------------------------------------
+
+// Credit debited from a workspace's balance and sent to Feed Spark, still
+// unconfirmed because Feed Spark did not answer for longer than the job's own
+// retries. Repeated with the same reference, which never credits twice.
+Schedule::command('feed-spark:retry-transfers')
+    ->everyFifteenMinutes()
+    ->withoutOverlapping(10)
+    ->onFailure(fn () => logger()->error('Feed Spark transfer retry pass failed'));
+
 // --- Gallery storage -----------------------------------------------------
 
 // Charge the coming month of every rented gigabyte of library space, and end
