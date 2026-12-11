@@ -61,6 +61,11 @@ return [
         // The Pix card through the core's send-pix. Off = the Pix key node
         // sends the key as text on this channel.
         'pix' => (bool) env('APIWAY_PIX_ENABLED', true),
+        // A lead seen only by its @lid (no number yet, common for ads leads)
+        // gets a thread keyed by that @lid at once, so the flow greets right
+        // away; it moves to the number when one turns up. Needs a core that
+        // sends to `@lid`. Off = the message waits for the number (parked).
+        'lid_threads' => (bool) env('APIWAY_LID_THREADS', true),
         // Calls through the core's call/make (the flow's Call node). Off until
         // the core ships the endpoint: the node is hidden from the builder and
         // a saved one is stepped over.

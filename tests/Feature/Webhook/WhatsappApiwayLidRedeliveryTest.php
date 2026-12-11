@@ -116,7 +116,10 @@ test('the lid alias is recorded so a later lid-only event resolves to the same c
         ->and(Message::orderBy('id')->pluck('body')->all())->toBe(['ppp', 'segunda']);
 });
 
-test('a lid-only event for a stranger is dropped rather than creating an unrepliable ghost thread', function () {
+test('with lid threads off, a lid-only event for a stranger is not stored as a thread', function () {
+    // With them on (the default) the stranger gets a repliable thread keyed by
+    // the @lid instead — see WhatsappApiwayLidThreadTest.
+    config(['services.apiway.lid_threads' => false]);
     Event::fake();
     $connection = lidConnection();
 
@@ -134,9 +137,14 @@ test('the lid alias is scoped to the tenant', function () {
     $theirs = lidConnection();
 
     $handler->handle($mine, lidGoodCopy());
-    // Same @lid, different tenant — must not borrow the other tenant's contact.
+    // Same @lid, different tenant — must not borrow the other tenant's contact:
+    // that tenant has never seen the number, so it gets a thread on the @lid.
     $handler->handle($theirs, lidRetryCopy('MSG-OTHER-TENANT', 'oi'));
 
-    expect(Conversation::where('connection_id', $theirs->id)->count())->toBe(0)
-        ->and(Message::count())->toBe(1);
+    $theirThread = Conversation::where('connection_id', $theirs->id)->sole();
+
+    expect($theirThread->external_id)->toBe(LID_HANDLE.'@lid')
+        ->and($theirThread->contact->tenant_id)->toBe($theirs->tenant_id)
+        ->and(Conversation::where('connection_id', $mine->id)->sole()->external_id)->toBe(LID_PHONE)
+        ->and(Message::count())->toBe(2);
 });

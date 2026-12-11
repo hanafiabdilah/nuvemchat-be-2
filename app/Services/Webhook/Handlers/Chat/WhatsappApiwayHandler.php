@@ -19,6 +19,7 @@ use App\Models\Message;
 use App\Models\MessageReaction;
 use App\Models\ParkedInboundMessage;
 use App\Services\Message\Apiway\ButtonReply;
+use App\Services\Contact\ContactConnections;
 use App\Services\Contact\PhoneBookContacts;
 use App\Services\Contact\Photo\ContactPhotoSyncer;
 use App\Services\Conversation\CallLog;
@@ -76,6 +77,13 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
     /** waE2E.ProtocolMessage_REVOKE — "delete for everyone". */
     private const PROTOCOL_TYPE_REVOKE = 0;
 
+    /**
+     * Marks, in `meta`, a message stored from an UndecryptableMessage event: a
+     * placeholder with no content yet, filled in when the readable copy (same
+     * ID) arrives. See handle() and fillPlaceholder().
+     */
+    private const UNDECRYPTABLE_FLAG = 'Undecryptable';
+
     public function handle(Connection $connection, array $payload)
     {
         // API Way wraps each whatsmeow event as:
@@ -111,6 +119,18 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
             $type = 'Message';
             $event['Message'] = [];
             $event['IsViewOnce'] = true;
+        } elseif ($type === 'UndecryptableMessage' && isset($event['Info']) && ! ($event['Info']['IsGroup'] ?? false) && ! ($event['Info']['IsFromMe'] ?? false)) {
+            // Any other private message WhatsApp did not let this device read.
+            // whatsmeow asks the sender's phone for it again, and the readable
+            // copy (same ID) usually follows — sometimes hours later, sometimes
+            // never. For an ads lead this event is often the first, and the only
+            // one that names the sender's number, so dropping it ("unhandled
+            // event") left the lead with no thread and no flow. It is kept as an
+            // empty placeholder: the thread opens and the flow greets now, and
+            // the readable copy fills the same message in (fillPlaceholder).
+            $type = 'Message';
+            $event['Message'] = [];
+            $event[self::UNDECRYPTABLE_FLAG] = true;
         }
 
         $event = ViewOnce::unwrap($event);
@@ -152,7 +172,7 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
             // blank "unsupported" bubble, and — racing the second — a duplicate
             // conversation, because both events missed the same find-or-create
             // SELECT. Envelope-only events carry nothing, so they are dropped.
-            if (! ViewOnce::is($event) && $this->isEnvelopeOnly($event['Message'] ?? [])) {
+            if (! ViewOnce::is($event) && ! $this->isUndecryptable($event) && $this->isEnvelopeOnly($event['Message'] ?? [])) {
                 Log::info('WhatsappApiwayHandler: skipping envelope-only message', [
                     'connection_id' => $connection->id,
                     'message_id' => $info['ID'] ?? null,
@@ -260,15 +280,39 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         $messageId = $info['ID'] ?? null;
         $lid = $this->getContactLid($event);
         $phone = $this->resolvePhoneFromJids($connection, $this->partnerJids($event));
-        $contactName = $this->getContactName($event) ?: $phone;
+        $isPlaceholder = $this->isUndecryptable($event);
+
+        // A lead first seen only by @lid is now named by number: the thread
+        // and the contact move to the number before anything looks them up.
+        if ($phone !== null) {
+            $this->adoptLidThread($connection, $phone, $lid);
+        }
+
+        // The number when there is one; a lead nobody has seen with a number
+        // yet gets a thread keyed by the @lid (lidThreadKey).
+        $chatKey = $phone ?? $this->lidThreadKey($lid);
+        $contactName = $this->getContactName($event) ?: $chatKey;
         $messageType = $this->getMessageType($event);
 
-        if (! $messageId || ! $phone) {
-            // An unresolvable @lid means a re-delivery for someone we have
-            // never seen with a phone. Keying a contact off the @lid would
-            // create an unrepliable ghost thread, so it is never stored as
-            // one — but it is not thrown away either: it waits until a later
-            // event says whose @lid that is.
+        // Checked before a thread is chosen: a stripped re-delivery of a stored
+        // message must never open a second thread under the @lid.
+        if ($messageId && $this->alreadyStored($connection, $messageId)) {
+            // Unless what is stored is a placeholder: the readable copy fills it in.
+            if (! $isPlaceholder && $this->fillPlaceholder($connection, $messageId, $event)) {
+                return;
+            }
+
+            Log::info('WhatsappApiwayHandler: message already stored on this connection', [
+                'message_id' => $messageId,
+                'unavailable_request_id' => $event['UnavailableRequestID'] ?? null,
+            ]);
+
+            return;
+        }
+
+        if (! $messageId || ! $chatKey) {
+            // With @lid threads switched off, an unresolvable @lid waits until a
+            // later event says whose @lid that is (replayParked).
             $parked = $messageId && $lid && $this->park($connection, $lid, $messageId, $event);
 
             Log::warning('WhatsappApiwayHandler: missing required fields', [
@@ -282,24 +326,17 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
             return;
         }
 
-        if ($this->alreadyStored($connection, $messageId)) {
-            Log::info('WhatsappApiwayHandler: message already stored on this connection', [
-                'message_id' => $messageId,
-                'unavailable_request_id' => $event['UnavailableRequestID'] ?? null,
-            ]);
-
-            return;
-        }
-
         $isNewConversation = false;
         $conversationForWelcome = null;
 
-        $message = DB::transaction(function () use ($connection, $event, $messageId, $phone, $lid, $contactName, $messageType, &$isNewConversation, &$conversationForWelcome) {
-            $contact = Contact::createFromExternalData($connection, $phone, $contactName, $phone);
+        $message = DB::transaction(function () use ($connection, $event, $messageId, $phone, $chatKey, $lid, $contactName, $messageType, &$isNewConversation, &$conversationForWelcome) {
+            $contact = Contact::createFromExternalData($connection, $chatKey, $contactName, $phone);
             $this->rememberLid($contact, $lid);
-            SyncContactPhoto::dispatchIfStale($contact, $connection);
+            if ($phone !== null) {
+                SyncContactPhoto::dispatchIfStale($contact, $connection);
+            }
 
-            $conversation = Conversation::where('external_id', $phone)
+            $conversation = Conversation::where('external_id', $chatKey)
                 ->where('contact_id', $contact->id)
                 ->where('connection_id', $connection->id)
                 ->whereIn('status', [ConversationStatus::Active, ConversationStatus::Pending, ConversationStatus::AiHandling])
@@ -307,13 +344,13 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
 
             // A contact back within the connection's tolerance, while the agent who
             // served them is online, continues that thread instead of a new one.
-            $conversation ??= LastAgentRouter::reopenPrevious($connection, $contact, (string) $phone, (string) $messageId);
+            $conversation ??= LastAgentRouter::reopenPrevious($connection, $contact, (string) $chatKey, (string) $messageId);
 
             if (! $conversation) {
                 $conversation = Conversation::create([
                     'contact_id' => $contact->id,
                     'connection_id' => $connection->id,
-                    'external_id' => $phone,
+                    'external_id' => $chatKey,
                     'status' => ConversationStatus::Pending,
                 ]);
                 $isNewConversation = true;
@@ -368,9 +405,16 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
             return;
         }
 
+        // A placeholder in a thread already under way answers nothing yet: the
+        // flow hears the readable copy (fillPlaceholder). In a new thread it is
+        // the opening message, and the flow greets below as for any other.
+        if ($isPlaceholder && ! $isNewConversation) {
+            return;
+        }
+
         // An incident is on and its notice answered this message: the flow
         // does not answer it again (IncidentResponder).
-        if (! $replayed && IncidentResponder::intercept($message)) {
+        if (! $replayed && ! $isPlaceholder && IncidentResponder::intercept($message)) {
             return;
         }
 
@@ -407,7 +451,13 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         $lid = $this->getContactLid($event);
         $phone = $this->resolvePhoneFromJids($connection, $this->partnerJids($event));
 
-        if (! $messageId || ! $phone) {
+        if ($phone !== null) {
+            $this->adoptLidThread($connection, $phone, $lid);
+        }
+
+        $chatKey = $phone ?? $this->lidThreadKey($lid);
+
+        if (! $messageId || ! $chatKey) {
             return;
         }
 
@@ -415,19 +465,19 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
             return; // already recorded (e.g. sent via our API, or re-delivered)
         }
 
-        $message = DB::transaction(function () use ($connection, $event, $messageId, $phone, $lid) {
+        $message = DB::transaction(function () use ($connection, $event, $messageId, $phone, $chatKey, $lid) {
             $conversation = Conversation::where('connection_id', $connection->id)
-                ->where('external_id', $phone)
+                ->where('external_id', $chatKey)
                 ->whereIn('status', [ConversationStatus::Active, ConversationStatus::Pending, ConversationStatus::AiHandling])
                 ->first();
 
             if (! $conversation) {
-                $contact = Contact::createFromExternalData($connection, $phone, $phone, $phone);
+                $contact = Contact::createFromExternalData($connection, $chatKey, $chatKey, $phone);
                 $this->rememberLid($contact, $lid);
                 $conversation = Conversation::create([
                     'contact_id' => $contact->id,
                     'connection_id' => $connection->id,
-                    'external_id' => $phone,
+                    'external_id' => $chatKey,
                     'status' => ConversationStatus::Pending,
                 ]);
             }
@@ -904,6 +954,12 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         $name = trim((string) ($action['fullName'] ?? $action['FullName'] ?? ''));
         if ($name === '') {
             $name = trim((string) ($action['firstName'] ?? $action['FirstName'] ?? ''));
+        }
+
+        // A lead whose thread is keyed by the @lid moves to the number first,
+        // so the address book renames that contact instead of adding a twin.
+        if ($phone !== null) {
+            $this->adoptLidThread($connection, $phone, $lid);
         }
 
         $outcome = app(PhoneBookContacts::class)->save($connection, $phone, $lid, $name);
@@ -1391,8 +1447,10 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
             return null;
         }
 
+        // A contact still keyed by the @lid itself (lidThreadKey) is no number.
         return Contact::where('tenant_id', $connection->tenant_id)
             ->where('lid', $lid)
+            ->where('external_id', 'not like', '%@lid')
             ->value('external_id');
     }
 
@@ -1467,6 +1525,158 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         if ($lid !== null && $contact->lid !== $lid) {
             $contact->update(['lid' => $lid]);
         }
+    }
+
+    /**
+     * The `@lid` as a thread key, for a lead nobody here has seen with a number
+     * yet — an ads lead often arrives that way, and waiting for the number
+     * (park) kept the lead without a thread or a flow for hours. The core sends
+     * to a `@lid` as to a number, so the thread is repliable and the flow greets
+     * at once; contact and thread move to the number as soon as an event names
+     * it (adoptLidThread). APIWAY_LID_THREADS=false goes back to waiting.
+     */
+    private function lidThreadKey(?string $lid): ?string
+    {
+        return $lid !== null && config('services.apiway.lid_threads', true) ? $lid : null;
+    }
+
+    /**
+     * A contact and thread keyed by a `@lid` (lidThreadKey) move to the number
+     * the moment an event names it — the identity everything else in the app
+     * keys on — so the customer keeps one thread and replies go to the number.
+     * If the number already has a contact, that contact takes the threads over
+     * (only the threads: anything else filed under the stand-in stays there).
+     */
+    private function adoptLidThread(Connection $connection, string $phone, ?string $lid): void
+    {
+        if ($lid === null) {
+            return;
+        }
+
+        $standIn = Contact::where('tenant_id', $connection->tenant_id)->where('external_id', $lid)->first();
+
+        if (! $standIn) {
+            return;
+        }
+
+        $owner = DB::transaction(function () use ($connection, $phone, $lid, $standIn) {
+            $owner = Contact::where('tenant_id', $connection->tenant_id)
+                ->where('external_id', $phone)
+                ->lockForUpdate()
+                ->first();
+
+            if ($owner) {
+                Conversation::where('contact_id', $standIn->id)->update(['contact_id' => $owner->id]);
+                $standIn->update(['lid' => null]);
+                ContactConnections::link($owner, $connection);
+            } else {
+                $owner = $standIn;
+                $owner->update(array_filter([
+                    'external_id' => $phone,
+                    'username' => $phone,
+                    // The @lid stood in for a name nobody gave; the number reads better.
+                    'name' => $owner->name === $lid ? $phone : null,
+                ]));
+            }
+
+            $this->rememberLid($owner, $lid);
+            Conversation::where('contact_id', $owner->id)->where('external_id', $lid)->update(['external_id' => $phone]);
+
+            return $owner;
+        });
+
+        Log::info('WhatsappApiwayHandler: @lid thread now keyed by the number', [
+            'connection_id' => $connection->id,
+            'contact_id' => $owner->id,
+            'merged_into_existing' => $owner->id !== $standIn->id,
+        ]);
+
+        Conversation::where('contact_id', $owner->id)
+            ->where('external_id', $phone)
+            ->whereIn('status', [ConversationStatus::Active, ConversationStatus::Pending, ConversationStatus::AiHandling])
+            ->get()
+            ->each(fn (Conversation $conversation) => broadcast(new ConversationUpdated($conversation->load('contact'))));
+    }
+
+    private function isUndecryptable(array $event): bool
+    {
+        return ($event[self::UNDECRYPTABLE_FLAG] ?? false) === true;
+    }
+
+    /**
+     * The readable copy of a message stored as a placeholder (handle(),
+     * UndecryptableMessage) arrived: its content goes into that same row. The
+     * flow hears it — unless the placeholder opened the thread: the flow
+     * already greeted that opening, and this is its text, not an answer.
+     * False when there is no placeholder for this ID.
+     */
+    private function fillPlaceholder(Connection $connection, string $messageId, array $event): bool
+    {
+        $placeholder = Message::whereHas('conversation', fn ($q) => $q->where('connection_id', $connection->id))
+            ->where('external_id', $messageId)
+            ->where('sender_type', SenderType::Incoming)
+            ->first();
+
+        if (! $placeholder || ! $this->isUndecryptable($placeholder->meta ?? [])) {
+            return false;
+        }
+
+        // The copy may be a stripped re-delivery (no SenderAlt, no PushName):
+        // the placeholder's Info stays wherever the copy has nothing.
+        $info = array_merge(
+            $placeholder->meta['Info'] ?? [],
+            array_filter($event['Info'] ?? [], fn ($value) => $value !== null && $value !== ''),
+        );
+        $meta = array_merge($event, ['Info' => $info]);
+        unset($meta[self::UNDECRYPTABLE_FLAG]);
+
+        $type = $this->getMessageType($event);
+        $body = $this->getMessageBody($event);
+
+        $filled = DB::transaction(function () use ($placeholder, $type, $body, $meta) {
+            $row = Message::whereKey($placeholder->id)->lockForUpdate()->first();
+
+            // Two copies racing: the first one fills it, the second is a duplicate.
+            if (! $row || ! $this->isUndecryptable($row->meta ?? [])) {
+                return null;
+            }
+
+            $row->update(['message_type' => $type, 'body' => $body, 'meta' => $meta]);
+
+            return $row;
+        });
+
+        if (! $filled) {
+            return true;
+        }
+
+        if (in_array($type, self::MEDIA_TYPES, true)) {
+            DownloadInboundMedia::dispatchFor($filled);
+        }
+
+        broadcast(new MessageUpdated($filled));
+        broadcast(new ConversationUpdated($filled->conversation->load('contact')));
+
+        $openedThread = $filled->conversation->messages()
+            ->where('sender_type', SenderType::Incoming)
+            ->orderBy('id')
+            ->value('id') === $filled->id;
+
+        Log::info('WhatsappApiwayHandler: placeholder filled in', [
+            'connection_id' => $connection->id,
+            'message_id' => $messageId,
+            'opened_thread' => $openedThread,
+        ]);
+
+        if (! $openedThread) {
+            try {
+                FlowRunner::resume($filled->conversation, $body ?? '');
+            } catch (\Throwable $th) {
+                Log::error('WhatsappApiwayHandler: failed to resume flow', ['error' => $th->getMessage()]);
+            }
+        }
+
+        return true;
     }
 
     private function isLidJid(?string $jid): bool

@@ -79,6 +79,12 @@ return [
             'path' => storage_path('logs/laravel.log'),
             'level' => env('LOG_LEVEL', 'debug'),
             'days' => env('LOG_DAILY_DAYS', 14),
+            // Every app/queue container writes the same daily file when
+            // storage/logs is a shared volume (it is in production, so a
+            // deploy no longer wipes the logs). Most run as www-data but
+            // queue-email runs as root: a file it opens first would be 0644
+            // root-owned and every other container would fail to log.
+            'permission' => 0666,
             'replace_placeholders' => true,
         ],
 

@@ -24,6 +24,9 @@ const PARKED_PHONE = '558881447724';
 const PARKED_LID = '118300696653886';
 
 beforeEach(function () {
+    // Parking is the path with @lid threads switched off; with them on, the
+    // lead gets a thread at once (WhatsappApiwayLidThreadTest).
+    config(['services.apiway.lid_threads' => false]);
     Event::fake();
     Http::fake(['*' => Http::response(['success' => true, 'data' => ['id' => 'OUT-'.uniqid()]])]);
 });
