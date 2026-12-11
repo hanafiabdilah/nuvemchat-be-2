@@ -20,6 +20,7 @@ use App\Models\User;
 use App\Services\Conversation\ConversationResolver;
 use App\Services\Conversation\OutboundConversationResolver;
 use App\Services\Message\ApiwaySendQueue;
+use App\Services\Email\EmailHtml;
 use App\Services\Message\Handlers\EmailHandler;
 use App\Services\Message\MessageService;
 use App\Services\Messaging\FreeFormWindow;
@@ -303,6 +304,9 @@ class BroadcastSender
                     ? $this->variables->resolveHtml($broadcast->payload['html'], $recipient)
                     : null,
                 galleryAttachmentIds: (array) ($broadcast->payload['gallery_attachments'] ?? []),
+                htmlFormat: ($broadcast->payload['html_format'] ?? null) === EmailHtml::FORMAT_HTML
+                    ? EmailHtml::FORMAT_HTML
+                    : EmailHtml::FORMAT_EDITOR,
             ),
         };
     }

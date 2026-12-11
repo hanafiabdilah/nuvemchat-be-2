@@ -79,6 +79,7 @@ class EmailTemplateController extends Controller
             'name' => ['required', 'string', 'max:120'],
             'subject' => ['nullable', 'string', 'max:255'],
             'html' => ['required', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            'format' => ['nullable', Rule::in(EmailHtml::FORMATS)],
             'scope' => ['required', Rule::in(['workspace', 'personal'])],
             'attachments' => ['nullable', 'array', 'max:'.EmailHandler::MAX_GALLERY_ATTACHMENTS],
             'attachments.*' => ['integer'],
@@ -90,7 +91,8 @@ class EmailTemplateController extends Controller
             ]);
         }
 
-        $html = EmailHtml::sanitize($data['html']);
+        $format = ($data['format'] ?? null) === EmailHtml::FORMAT_HTML ? EmailHtml::FORMAT_HTML : EmailHtml::FORMAT_EDITOR;
+        $html = EmailHtml::clean($data['html'], $format);
 
         if ($html === null) {
             throw ValidationException::withMessages(['html' => 'Escreva o conteúdo do modelo.']);
@@ -115,6 +117,7 @@ class EmailTemplateController extends Controller
             'name' => trim($data['name']),
             'subject' => trim((string) ($data['subject'] ?? '')) ?: null,
             'html' => $html,
+            'format' => $format,
             'attachments' => $ids === [] ? null : $ids,
             'user_id' => $data['scope'] === 'workspace' ? null : ($template && ! $template->isShared() ? $template->user_id : $user->id),
         ];
@@ -169,6 +172,7 @@ class EmailTemplateController extends Controller
             'name' => $template->name,
             'subject' => $template->subject,
             'html' => $template->html,
+            'format' => $template->format === EmailHtml::FORMAT_HTML ? EmailHtml::FORMAT_HTML : EmailHtml::FORMAT_EDITOR,
             'scope' => $template->isShared() ? 'workspace' : 'personal',
             'can_edit' => $template->isEditableBy($user),
             // A file deleted from the gallery after the template was written is

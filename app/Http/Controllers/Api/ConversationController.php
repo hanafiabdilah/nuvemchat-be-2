@@ -408,6 +408,9 @@ class ConversationController extends Controller
             'subject' => ['nullable', 'string', 'max:255'],
             'message' => ['required_without_all:attachments,html,gallery_attachments', 'nullable', 'string'],
             'html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            // `editor` (the visual editor, the default) or `html`: a document
+            // the person wrote or uploaded, cleaned by a wider set of rules.
+            'html_format' => ['nullable', Rule::in(EmailHtml::FORMATS)],
             'attachments' => ['nullable', 'array', 'max:20'],
             'attachments.*' => ['file', 'max:25600'],
             // Gallery files (a template's presentation), attached by reference.
@@ -443,6 +446,7 @@ class ConversationController extends Controller
                 $request->file('attachments', []),
                 $validated['html'] ?? null,
                 $validated['gallery_attachments'] ?? [],
+                $validated['html_format'] ?? EmailHtml::FORMAT_EDITOR,
             ),
             trim((string) ($validated['name'] ?? '')) ?: null,
         );

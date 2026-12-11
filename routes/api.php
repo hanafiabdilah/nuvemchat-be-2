@@ -74,6 +74,7 @@ use App\Http\Controllers\Api\CallController;
 use App\Http\Controllers\Api\ConnectionCallingController;
 use App\Http\Controllers\Api\ConversationController;
 use App\Http\Controllers\Api\EmailRecipientController;
+use App\Http\Controllers\Api\EmailPreviewController;
 use App\Http\Controllers\Api\EmailSignatureController;
 use App\Http\Controllers\Api\EmailTemplateController;
 use App\Http\Controllers\Api\ConversationFlowController;
@@ -577,6 +578,8 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
         Route::delete('/email/templates/{id}', [EmailTemplateController::class, 'destroy']);
         Route::get('/email/signature', [EmailSignatureController::class, 'show']);
         Route::put('/email/signature', [EmailSignatureController::class, 'update'])->middleware('throttle:30,1,email-signature');
+        // The cleaned version of an HTML e-mail, for the preview beside the code.
+        Route::post('/email/html-preview', EmailPreviewController::class)->middleware('throttle:120,1,email-html-preview');
         Route::get('/conversations/{id}', [ConversationController::class, 'show']);
         Route::get('/conversations/{id}/variables', [ConversationController::class, 'variables']);
         Route::get('/conversations/{id}/participants', [ConversationController::class, 'participants']);

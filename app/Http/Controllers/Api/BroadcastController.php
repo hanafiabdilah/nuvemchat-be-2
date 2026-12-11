@@ -403,6 +403,7 @@ class BroadcastController extends Controller
                 || ($contentType === ContentType::Email->value && ! $request->filled('payload.html'))
             ), 'nullable', 'string'],
             'payload.html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            'payload.html_format' => ['nullable', Rule::in(EmailHtml::FORMATS)],
             'payload.gallery_attachments' => ['nullable', 'array', 'max:'.EmailHandler::MAX_GALLERY_ATTACHMENTS],
             'payload.gallery_attachments.*' => ['integer'],
             'payload.subject' => [Rule::requiredIf($contentType === ContentType::Email->value), 'string', 'max:255'],
@@ -432,8 +433,9 @@ class BroadcastController extends Controller
     private function withEmailHtml(array $data): array
     {
         $html = $data['payload']['html'] ?? null;
+        $format = ($data['payload']['html_format'] ?? null) === EmailHtml::FORMAT_HTML ? EmailHtml::FORMAT_HTML : EmailHtml::FORMAT_EDITOR;
         $gallery = $data['payload']['gallery_attachments'] ?? [];
-        unset($data['payload']['html'], $data['payload']['gallery_attachments']);
+        unset($data['payload']['html'], $data['payload']['html_format'], $data['payload']['gallery_attachments']);
 
         if ($data['content_type'] !== ContentType::Email->value) {
             return $data;
@@ -447,13 +449,16 @@ class BroadcastController extends Controller
             return $data;
         }
 
-        $clean = EmailHtml::sanitize($html);
+        $clean = EmailHtml::clean($html, $format);
 
         if ($clean === null) {
             throw ValidationException::withMessages(['payload.html' => __('validation.required', ['attribute' => 'body'])]);
         }
 
         $data['payload']['html'] = $clean;
+        if ($format === EmailHtml::FORMAT_HTML) {
+            $data['payload']['html_format'] = $format;
+        }
         $data['payload']['body'] = EmailHtml::toText($clean);
 
         return $data;
@@ -518,6 +523,7 @@ class BroadcastController extends Controller
             'name' => ['nullable', 'string', 'max:255'],
             'subject' => ['required', 'string', 'max:255'],
             'html' => ['required', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            'html_format' => ['nullable', Rule::in(EmailHtml::FORMATS)],
             'gallery_attachments' => ['nullable', 'array', 'max:'.EmailHandler::MAX_GALLERY_ATTACHMENTS],
             'gallery_attachments.*' => ['integer'],
             'rate_per_minute' => ['nullable', 'integer', 'min:1'],
@@ -530,7 +536,8 @@ class BroadcastController extends Controller
         $connection = $this->resolveConnection($request, (int) $data['connection_id']);
         $this->assertChannelAccepts($connection, ContentType::Email, $data['rate_per_minute'] ?? null);
 
-        $html = EmailHtml::sanitize($data['html']);
+        $format = ($data['html_format'] ?? null) === EmailHtml::FORMAT_HTML ? EmailHtml::FORMAT_HTML : EmailHtml::FORMAT_EDITOR;
+        $html = EmailHtml::clean($data['html'], $format);
 
         if ($html === null) {
             throw ValidationException::withMessages(['html' => __('validation.required', ['attribute' => 'body'])]);
@@ -568,7 +575,7 @@ class BroadcastController extends Controller
         $subject = trim($data['subject']);
         $gallery = $this->galleryAttachmentIds($data['gallery_attachments'] ?? []);
 
-        $broadcast = DB::transaction(function () use ($data, $connection, $user, $subject, $html, $recipients, $gallery) {
+        $broadcast = DB::transaction(function () use ($data, $connection, $user, $subject, $html, $format, $recipients, $gallery) {
             $broadcast = Broadcast::create([
                 'tenant_id' => $connection->tenant_id,
                 'connection_id' => $connection->id,
@@ -580,6 +587,7 @@ class BroadcastController extends Controller
                     'subject' => $subject,
                     'body' => EmailHtml::toText($html),
                     'html' => $html,
+                    'html_format' => $format === EmailHtml::FORMAT_HTML ? $format : [],
                     'gallery_attachments' => $gallery,
                 ], fn ($value) => $value !== []),
                 'rate_per_minute' => $data['rate_per_minute'] ?? $connection->channel->broadcastDefaultRatePerMinute(),

@@ -23,6 +23,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Symfony\Component\Mailer\Mailer;
@@ -56,6 +57,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         validator($data, [
             'message' => ['required_without_all:attachments,html,gallery_attachments', 'nullable', 'string'],
             'html' => ['nullable', 'string', 'max:'.EmailHtml::MAX_LENGTH],
+            'html_format' => ['nullable', Rule::in(EmailHtml::FORMATS)],
             'attachments' => ['nullable', 'array', 'max:20'],
             'attachments.*' => ['file', 'max:25600'],
             'gallery_attachments' => ['nullable', 'array', 'max:'.self::MAX_GALLERY_ATTACHMENTS],
@@ -146,7 +148,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
      * @param array<int, UploadedFile> $attachments
      * @param array<int, int|string> $galleryAttachmentIds
      */
-    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = [], ?string $html = null, array $galleryAttachmentIds = []): Message
+    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = [], ?string $html = null, array $galleryAttachmentIds = [], string $htmlFormat = EmailHtml::FORMAT_EDITOR): Message
     {
         $connection = $conversation->connection;
         $credentials = $this->credentials($connection->credentials ?? []);
@@ -155,7 +157,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         $gallery = $this->galleryAttachments($conversation, $galleryAttachmentIds);
         $personName = (string) ($conversation->contact?->name ?? '');
 
-        $html = is_string($html) ? EmailHtml::sanitize(VariableResolver::fill($html, $personName, $recipient, html: true)) : null;
+        $html = is_string($html) ? EmailHtml::clean(VariableResolver::fill($html, $personName, $recipient, html: true), $htmlFormat) : null;
         $newText = $html !== null ? EmailHtml::toText($html) : trim(VariableResolver::fill($body, $personName, $recipient));
         $subject = trim(VariableResolver::fill($subject, $personName, $recipient));
         if ($subject === '') {
@@ -170,7 +172,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             ->text($newText);
 
         if ($html !== null) {
-            $email->html(EmailHtml::document($html));
+            $email->html(EmailHtml::outgoing($html, $htmlFormat));
         }
 
         $email->getHeaders()->addIdHeader('Message-ID', $messageId);
@@ -193,7 +195,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             $emailMeta['attachments'] = $storedAttachments;
         }
         if ($html !== null) {
-            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::archive($html));
+            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::kept($html, $htmlFormat));
         }
 
         $message = $conversation->messages()->create([
@@ -484,8 +486,9 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
 
         $gallery = $this->galleryAttachments($conversation, (array) ($data['gallery_attachments'] ?? []));
         $personName = (string) ($conversation->contact?->name ?? '');
+        $htmlFormat = ($data['html_format'] ?? null) === EmailHtml::FORMAT_HTML ? EmailHtml::FORMAT_HTML : EmailHtml::FORMAT_EDITOR;
         $html = is_string($data['html'] ?? null)
-            ? EmailHtml::sanitize(VariableResolver::fill($data['html'], $personName, $recipient, html: true))
+            ? EmailHtml::clean(VariableResolver::fill($data['html'], $personName, $recipient, html: true), $htmlFormat)
             : null;
         $newText = $html !== null ? EmailHtml::toText($html) : trim((string) ($data['message'] ?? ''));
         $messageId = $this->generateMessageId($credentials['email']);
@@ -501,7 +504,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             ->text($body);
 
         if ($html !== null) {
-            $email->html(EmailHtml::document($html.$this->htmlQuote($conversation, $original)));
+            $email->html(EmailHtml::outgoing($html, $htmlFormat, $this->htmlQuote($conversation, $original)));
         }
 
         $email->getHeaders()->addIdHeader('Message-ID', $messageId);
@@ -538,7 +541,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
         // Only the new part is kept, like `body`: the quoted original is the
         // message right above this one in the thread already.
         if ($html !== null) {
-            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::archive($html));
+            $emailMeta['html_path'] = $this->storeHtml(EmailHtml::kept($html, $htmlFormat));
         }
 
         $message = $conversation->messages()->create([

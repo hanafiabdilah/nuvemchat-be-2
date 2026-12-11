@@ -300,3 +300,152 @@ test('an e-mail campaign drafted with HTML stores the text part derived from it'
 
     expect(Broadcast::find($response->json('data.id'))->payload['body'])->toBe("Linha um\nLinha dois");
 });
+
+/*
+ * HTML the person wrote or uploaded (html_format = html): a whole document,
+ * cleaned by wider rules than the editor's subset.
+ */
+
+const DESIGNED_EMAIL = <<<'HTML'
+<!DOCTYPE html><html><head><title>Oferta</title>
+<style>.btn{background:#0a7;color:#fff} td > p{margin:0} .x{background:url(data:image/png;base64,AA)} @import url(https://evil.example/a.css); .y{position:fixed}</style>
+</head>
+<body bgcolor="#f4f4f4" style="font-family: 'Helvetica Neue', Arial" onload="alert(1)">
+<table width="600" cellpadding="0" cellspacing="0" align="center" style="border-collapse:collapse; position:fixed">
+<tr><td valign="top" style="padding:24px"><h1 class="btn">Olá {{contact.first_name}}</h1>
+<img src="https://cdn.example.com/logo.png" width="120" alt="logo"><img src="data:image/png;base64,AAAA">
+<a href="javascript:alert(1)">mau</a> <a href="https://pingly.com.br">site</a>
+<script>alert(1)</script><iframe src="https://x.example"></iframe><form><input name="cpf"></form>
+</td></tr></table></body></html>
+HTML;
+
+test('an uploaded HTML document keeps its layout and loses what runs, submits or escapes its box', function () {
+    $doc = EmailHtml::clean(DESIGNED_EMAIL, EmailHtml::FORMAT_HTML);
+
+    expect($doc)->toStartWith('<!DOCTYPE html>')
+        // Layout: tables, old attributes, head styles and the body's own look.
+        ->toContain('<table width="600" cellpadding="0" cellspacing="0" align="center"')
+        ->toContain('<td valign="top" style="padding: 24px">')
+        ->toContain('.btn{background:#0a7;color:#fff} td > p{margin:0}')
+        ->toContain('<body style="background-color: #f4f4f4; font-family:')
+        ->toContain('<img src="https://cdn.example.com/logo.png"')
+        ->toContain('href="https://pingly.com.br"')
+        // Gone: code, forms, frames, data: images, imports, fixed positioning.
+        ->not->toContain('script')
+        ->not->toContain('onload')
+        ->not->toContain('iframe')
+        ->not->toContain('<form')
+        ->not->toContain('<input')
+        ->not->toContain('data:')
+        ->not->toContain('@import')
+        ->not->toContain('javascript')
+        ->not->toContain('position: fixed')
+        ->not->toContain('position:fixed')
+        ->not->toContain('<title>');
+
+    expect(EmailHtml::toText($doc))->toBe("Olá {{contact.first_name}}\n\nmau site (https://pingly.com.br)")
+        ->and(EmailHtml::clean('<script>x</script><p> </p>', EmailHtml::FORMAT_HTML))->toBeNull()
+        // A fragment without <html> or <body> becomes a document too, in the
+        // editor's font rather than the client's default serif.
+        ->and(EmailHtml::clean('<p>Oi</p>', EmailHtml::FORMAT_HTML))
+        ->toContain('<body style="font-family: Arial, Helvetica, sans-serif"><p>Oi</p></body>');
+});
+
+test('composing in HTML mode sends the document as it is, tokens filled and escaped', function () {
+    $transport = htmlComposeTransport();
+    $user = BroadcastFixtures::user();
+    $connection = htmlComposeMailbox($user);
+
+    $response = $this->actingAs($user)->postJson('/api/conversations/compose-email', [
+        'connection_id' => $connection->id,
+        'to' => 'maya@example.com',
+        'name' => '<Maya> Lestari',
+        'subject' => 'Oferta',
+        'html' => DESIGNED_EMAIL,
+        'html_format' => 'html',
+    ])->assertCreated();
+
+    /** @var Email $sent */
+    $sent = $transport->messages[0];
+    expect($sent->getHtmlBody())->toContain('<style>.btn{background:#0a7')
+        ->toContain('<h1 class="btn">Olá &lt;Maya&gt;</h1>')
+        ->not->toContain('pingly-mail')
+        ->not->toContain('script')
+        ->and($sent->getTextBody())->toBe("Olá <Maya>\n\nmau site (https://pingly.com.br)");
+
+    // The kept copy carries the head's rules inside the body, where the reader keeps them.
+    $path = Conversation::find($response->json('data.id'))->messages()->first()->meta['email']['html_path'];
+    expect(MediaStorage::disk()->get($path))
+        ->toContain('<div class="pingly-mail" style="background-color: #f4f4f4;')
+        ->toContain('<style>.btn{background:#0a7');
+});
+
+test('an HTML reply puts the quoted original inside the document body', function () {
+    $transport = htmlComposeTransport();
+    $user = BroadcastFixtures::user();
+    $connection = htmlComposeMailbox($user);
+    $contact = BroadcastFixtures::contact($user, 'cliente@example.com', 'Cliente', Channel::Email);
+    $conversation = Conversation::create([
+        'connection_id' => $connection->id,
+        'contact_id' => $contact->id,
+        'external_id' => 'thread-html',
+        'status' => ConversationStatus::Active,
+        'user_id' => $user->id,
+    ]);
+    $conversation->messages()->create([
+        'external_id' => '<orig@example.com>',
+        'sender_type' => SenderType::Incoming,
+        'message_type' => MessageType::Text,
+        'body' => 'Quero $1 de desconto',
+        'sent_at' => now(),
+        'meta' => ['email' => ['subject' => 'Preço', 'message_id' => '<orig@example.com>']],
+    ]);
+
+    $this->actingAs($user)->postJson("/api/conversations/{$conversation->id}/send-message", [
+        'message' => 'x',
+        'html' => '<html><body><table><tr><td>Segue a proposta</td></tr></table></body></html>',
+        'html_format' => 'html',
+    ])->assertOk();
+
+    $html = $transport->messages[0]->getHtmlBody();
+    expect($html)->toContain('<td>Segue a proposta</td>')
+        ->toContain('Quero $1 de desconto')
+        ->toEndWith('</body></html>');
+    expect(strpos($html, 'Quero'))->toBeGreaterThan(strpos($html, 'Segue a proposta'));
+});
+
+test('a template, a campaign and the preview keep the HTML format', function () {
+    Queue::fake();
+    $user = BroadcastFixtures::user(['broadcasts.view', 'broadcasts.create', 'broadcasts.send', 'customers.view']);
+    $connection = htmlComposeMailbox($user);
+
+    $template = $this->actingAs($user)->postJson('/api/email/templates', [
+        'name' => 'Oferta', 'html' => DESIGNED_EMAIL, 'format' => 'html', 'scope' => 'personal',
+    ])->assertCreated()->json('data');
+    expect($template['format'])->toBe('html')
+        ->and($template['html'])->toContain('<table width="600"')
+        ->and($template['html'])->not->toContain('script');
+
+    $preview = $this->actingAs($user)->postJson('/api/email/html-preview', ['html' => DESIGNED_EMAIL])->assertOk()->json('data');
+    expect($preview['html'])->toContain('<table width="600"')->not->toContain('iframe')
+        ->and($preview['text'])->toContain('Olá {{contact.first_name}}');
+
+    $maya = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Maya', 'email' => 'maya@example.com']);
+    $response = $this->actingAs($user)->postJson('/api/broadcasts/customers', [
+        'connection_id' => $connection->id,
+        'subject' => 'Oferta',
+        'html' => DESIGNED_EMAIL,
+        'html_format' => 'html',
+        'ids' => [$maya->id],
+    ])->assertCreated();
+
+    $broadcast = Broadcast::findOrFail($response->json('data.id'));
+    expect($broadcast->payload['html_format'])->toBe('html');
+
+    $transport = htmlComposeTransport();
+    $recipient = BroadcastRecipient::where('broadcast_id', $broadcast->id)->firstOrFail();
+    app(BroadcastSender::class)->send($broadcast, $recipient);
+
+    expect($transport->messages[0]->getHtmlBody())->toContain('<style>.btn{background:#0a7')
+        ->toContain('<h1 class="btn">Olá Maya</h1>');
+});

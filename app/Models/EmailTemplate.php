@@ -19,6 +19,7 @@ class EmailTemplate extends Model
         'name',
         'subject',
         'html',
+        'format',
         'attachments',
     ];
 
