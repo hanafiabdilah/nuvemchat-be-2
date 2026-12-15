@@ -44,6 +44,16 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
     /** Keys that may carry the node's message id in a send response (matched case-insensitively). */
     private const ID_KEYS = ['id', 'messageid', 'message_id', 'msgid'];
 
+    /**
+     * The field on every send-* that quotes an earlier message (the core fills
+     * in the quoted author and excerpt itself). Not `messageId`: on send-* that
+     * names the id the *new* message is given, so replies sent with it left the
+     * panel unquoted — and could reuse the quoted message's id. Edit, delete,
+     * react and read-message still take `messageId`, because there it is the
+     * target message.
+     */
+    private const REPLY_FIELD = 'replyTo';
+
     /** Our key types in the core's spelling (send-pix `type`). */
     private const PIX_KEY_TYPES = [
         'cpf' => 'cpf',
@@ -134,7 +144,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
         ], $extraPayload);
 
         if ($repliedMessageExternalId) {
-            $payload['messageId'] = $repliedMessageExternalId;
+            $payload[self::REPLY_FIELD] = $repliedMessageExternalId;
         }
 
         $response = $this->post($connection, 'send-' . $endpointType, $payload, $idempotencyKey);
@@ -371,7 +381,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ];
 
             if ($repliedMessageExternalId) {
-                $payload['messageId'] = $repliedMessageExternalId;
+                $payload[self::REPLY_FIELD] = $repliedMessageExternalId;
             }
 
             $responseArray = $this->sendResult(
@@ -708,7 +718,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ] + $this->viewOnceFields($data);
 
             if ($repliedMessageExternalId) {
-                $payload['messageId'] = $repliedMessageExternalId;
+                $payload[self::REPLY_FIELD] = $repliedMessageExternalId;
             }
 
             $responseArray = $this->sendResult(
@@ -806,7 +816,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
 
             $repliedMessageExternalId = $this->getRepliedMessageExternalId($conversation, $data['replied_message_id'] ?? null);
             if ($repliedMessageExternalId) {
-                $payload['messageId'] = $repliedMessageExternalId;
+                $payload[self::REPLY_FIELD] = $repliedMessageExternalId;
             }
 
             $responseArray = $this->sendResult(
@@ -943,7 +953,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ];
 
             if ($repliedMessageExternalId) {
-                $payload['messageId'] = $repliedMessageExternalId;
+                $payload[self::REPLY_FIELD] = $repliedMessageExternalId;
             }
 
             $responseArray = $this->sendResult(
@@ -1062,7 +1072,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ] + $this->viewOnceFields($data);
 
             if ($repliedMessageExternalId) {
-                $payload['messageId'] = $repliedMessageExternalId;
+                $payload[self::REPLY_FIELD] = $repliedMessageExternalId;
             }
 
             $responseArray = $this->sendResult(
@@ -1206,7 +1216,7 @@ class WhatsappApiwayHandler implements MessageHandlerInterface, SendsTypingIndic
             ];
 
             if ($repliedMessageExternalId) {
-                $payload['messageId'] = $repliedMessageExternalId;
+                $payload[self::REPLY_FIELD] = $repliedMessageExternalId;
             }
 
             $responseArray = $this->sendResult(
