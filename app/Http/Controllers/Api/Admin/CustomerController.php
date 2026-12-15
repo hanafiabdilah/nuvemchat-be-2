@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Admin;
 
 use App\Enums\Billing\SubscriptionStatus;
+use App\Enums\Customer\CustomerCategory;
 use App\Http\Controllers\Api\Admin\Concerns\AdminListing;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Admin\CustomerResource;
@@ -14,6 +15,7 @@ use App\Models\Tenant;
 use App\Models\User;
 use App\Services\Market\MarketDocuments;
 use App\Services\Otp\OtpService;
+use App\Support\CountedCustomers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -34,6 +36,7 @@ class CustomerController extends Controller
      * - search: owner name, e-mail or WhatsApp number
      * - status: the current subscription's status, any of; "none" = no plan
      * - plan_id, market: any of
+     * - category: normal|courtesy
      * - verified: yes|no — the owner's WhatsApp confirmed by OTP
      * - activity: active|inactive — has had at least one conversation
      * - created_from/created_to, period_end_from/period_end_to: Y-m-d, inclusive
@@ -52,6 +55,7 @@ class CustomerController extends Controller
             'plan_id.*' => ['integer'],
             'market' => ['sometimes', 'array'],
             'market.*' => ['string', 'size:2'],
+            'category' => ['sometimes', 'nullable', Rule::enum(CustomerCategory::class)],
             'verified' => ['sometimes', 'nullable', Rule::in(['yes', 'no'])],
             'activity' => ['sometimes', 'nullable', Rule::in(['active', 'inactive'])],
             'created_from' => ['sometimes', 'nullable', 'date_format:Y-m-d'],
@@ -87,8 +91,10 @@ class CustomerController extends Controller
     {
         return response()->json([
             'data' => [
-                'total' => Tenant::query()->count(),
-                'new_7d' => Tenant::query()->where('created_at', '>=', now()->subDays(7))->count(),
+                // Courtesy workspaces are in the list but not in the count.
+                'total' => CountedCustomers::tenants()->count(),
+                'courtesy' => count(CountedCustomers::excludedIds()),
+                'new_7d' => CountedCustomers::tenants()->where('created_at', '>=', now()->subDays(7))->count(),
                 'filters' => [
                     'statuses' => array_map(fn (SubscriptionStatus $s) => $s->value, SubscriptionStatus::cases()),
                     // Retired plans included: their customers are still here.
@@ -138,6 +144,7 @@ class CustomerController extends Controller
             ->when($f['plan_id'] ?? [], fn ($query, $ids) => $query->whereHas('currentSubscription', fn ($s) => $s->whereIn('plan_id', $ids)))
             // The Markets page links its workspace count here.
             ->when($f['market'] ?? [], fn ($query, $codes) => $query->whereIn('market_code', array_map('strtoupper', $codes)))
+            ->when($f['category'] ?? null, fn ($query, $category) => $query->where('tenants.category', $category))
             ->when(($f['verified'] ?? null) === 'yes', fn ($query) => $query->whereHas('user', fn ($q) => $q->whereNotNull('whatsapp_verified_at')))
             ->when(($f['verified'] ?? null) === 'no', fn ($query) => $query->whereDoesntHave('user', fn ($q) => $q->whereNotNull('whatsapp_verified_at')))
             ->when(($f['activity'] ?? null) === 'active', fn ($query) => $query->has('conversations'))
@@ -392,6 +399,39 @@ class CustomerController extends Controller
             ->loadCount(['users', 'connections', 'contacts', 'conversations']);
 
         return (new CustomerResource($tenant))->response();
+    }
+
+    /**
+     * Mark customers as courtesy, or count them again. Takes several at once:
+     * the list offers it on ticked rows, the customer's page on one.
+     */
+    public function setCategory(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'category' => ['required', Rule::enum(CustomerCategory::class)],
+            'tenant_ids' => ['required', 'array', 'min:1', 'max:500'],
+            'tenant_ids.*' => ['integer', 'exists:tenants,id'],
+        ]);
+
+        $category = CustomerCategory::from($validated['category']);
+
+        $changed = Tenant::query()
+            ->whereIn('id', $validated['tenant_ids'])
+            ->where('category', '!=', $category->value)
+            ->get();
+
+        foreach ($changed as $tenant) {
+            $tenant->forceFill(['category' => $category])->save();
+        }
+
+        if ($changed->isNotEmpty()) {
+            AuditLog::record('customers.category', "Marked {$changed->count()} customer(s) as {$category->value}", [
+                'category' => $category->value,
+                'tenant_ids' => $changed->pluck('id')->all(),
+            ]);
+        }
+
+        return response()->json(['data' => ['category' => $category->value, 'changed' => $changed->count()]]);
     }
 
     /**

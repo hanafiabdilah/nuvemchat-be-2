@@ -1494,8 +1494,21 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
             Route::get('/customers/{tenant}', [AdminCustomerController::class, 'show']);
         });
 
-        Route::put('/customers/{tenant}', [AdminCustomerController::class, 'update'])
-            ->middleware('permission:bo.customers.update');
+        Route::middleware('permission:bo.customers.update')->group(function () {
+            // Before {tenant}: "category" is not a customer id.
+            Route::put('/customers/category', [AdminCustomerController::class, 'setCategory']);
+            Route::put('/customers/{tenant}', [AdminCustomerController::class, 'update']);
+        });
+
+        // Prospects: people who signed up and never activated a plan, and the
+        // attempt to win them back. The message goes out in the platform's name.
+        Route::middleware('permission:bo.prospects.manage')->group(function () {
+            Route::get('/prospects', [\App\Http\Controllers\Api\Admin\AdminProspectController::class, 'index']);
+            Route::get('/prospects/summary', [\App\Http\Controllers\Api\Admin\AdminProspectController::class, 'summary']);
+            Route::put('/prospects/{tenant}', [\App\Http\Controllers\Api\Admin\AdminProspectController::class, 'update']);
+            Route::post('/prospects/{tenant}/message', [\App\Http\Controllers\Api\Admin\AdminProspectController::class, 'message'])
+                ->middleware('throttle:30,1,prospect-message');
+        });
 
         // Users (tenant users) — platform-wide
         Route::get('/users', [AdminUserController::class, 'index'])

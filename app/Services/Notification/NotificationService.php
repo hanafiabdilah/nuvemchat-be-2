@@ -26,10 +26,13 @@ class NotificationService
      * @param string               $to     Recipient WhatsApp number (digits; normalized here).
      * @param array<string, mixed> $vars   Template variables, e.g. ['name' => 'Ana', 'plan' => 'Pro'].
      * @param int|null             $userId Attributed on the audit log row when known.
+     * @param bool                 $queued Hand it to the queue worker, one attempt only, instead of
+     *                                     sending when this process ends. For batches: there, one
+     *                                     refused number would take the rest of the run down with it.
      * @return bool True when the message was queued; false when a toggle or a
      *              missing recipient suppressed it. Says nothing about delivery.
      */
-    public function send(NotificationType $type, string $to, array $vars = [], ?int $userId = null): bool
+    public function send(NotificationType $type, string $to, array $vars = [], ?int $userId = null, bool $queued = false): bool
     {
         // Required events (the OTP) ignore both switches — turning notifications off
         // must not break signup verification. This is what isRequired() has always
@@ -56,7 +59,7 @@ class NotificationService
         // hang a web request (the bug recorded in OtpService::dispatch()) nor abort a
         // console batch mid-loop. The job resolves the provider and records the
         // attempt to whatsapp_message_logs either way.
-        SendWhatsappMessageJob::dispatchAfterResponse(
+        $message = [
             $to,
             // In the recipient's own language, resolved from the account the
             // caller already identified for the log. One extra read on a path
@@ -66,7 +69,17 @@ class NotificationService
             $this->render($type, $vars, $this->localeFor($userId)),
             $type->logType(),
             $userId,
-        );
+        ];
+
+        if ($queued) {
+            $job = new SendWhatsappMessageJob(...$message);
+            // A send that timed out may have arrived: a second attempt would be
+            // a second message.
+            $job->tries = 1;
+            dispatch($job);
+        } else {
+            SendWhatsappMessageJob::dispatchAfterResponse(...$message);
+        }
 
         return true;
     }

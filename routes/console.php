@@ -184,6 +184,13 @@ Schedule::command('apiway:sync-connection-status')
     ->withoutOverlapping(5)
     ->onFailure(fn () => logger()->error('API Way connection status sync failed'));
 
+// People who signed up a day ago and have not activated a plan get one message
+// from us (Back Office → Prospects). Hourly, and only in their daytime.
+Schedule::command('prospects:send-recovery')
+    ->hourlyAt(10)
+    ->withoutOverlapping(30)
+    ->onFailure(fn () => logger()->error('Prospect recovery messages failed'));
+
 // The new-leads summaries people asked for on their own WhatsApp (Settings →
 // Notifications): hourly ones every hour, daily ones at 08:00 workspace time.
 Schedule::command('alerts:lead-summary')

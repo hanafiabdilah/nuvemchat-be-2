@@ -15,6 +15,7 @@ use App\Services\Money\ExchangeRates;
 use App\Services\Money\MarketMoney;
 use App\Services\Credits\CreditPricing;
 use App\Services\Credits\CreditService;
+use App\Support\CountedCustomers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -123,12 +124,13 @@ class AdminCreditController extends Controller
      * Held money is a liability — service paid for and not yet delivered —
      * and reais plus rupiah is not an amount, so it is never added across
      * currencies. Only positive balances count: a wallet below zero owes the
-     * platform, it does not hold anything.
+     * platform, it does not hold anything. Courtesy workspaces are not counted.
      */
     public function summary(): JsonResponse
     {
         $held = CreditWallet::query()
             ->where('balance_cents', '>', 0)
+            ->whereNotIn('tenant_id', CountedCustomers::excludedIds())
             ->selectRaw('currency, SUM(balance_cents) as held, COUNT(*) as wallets')
             ->groupBy('currency')
             ->orderBy('currency')

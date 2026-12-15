@@ -19,6 +19,12 @@ enum NotificationType: string
     case PasswordResetOtp = 'password_reset_otp';
     case PasswordChanged = 'password_changed';
     case WelcomeRegistration = 'welcome_registration';
+    /**
+     * Signed up a day ago and never activated a plan. Sent once by
+     * prospects:send-recovery, or by hand from Back Office → Prospects; the
+     * answer lands in the team's own Pingly inbox.
+     */
+    case ProspectRecovery = 'prospect_recovery';
     case SubscriptionActivated = 'subscription_activated';
     case SubscriptionDue = 'subscription_due';
     case SubscriptionPastDue = 'subscription_past_due';
@@ -126,6 +132,7 @@ enum NotificationType: string
             self::PasswordResetOtp => 'Password reset code (OTP)',
             self::PasswordChanged => 'Password changed confirmation',
             self::WelcomeRegistration => 'Welcome (registration)',
+            self::ProspectRecovery => 'Prospect recovery (no plan after 1 day)',
             self::SubscriptionActivated => 'Subscription activated',
             self::SubscriptionDue => 'Subscription due date',
             self::SubscriptionPastDue => 'Payment overdue',
@@ -219,6 +226,7 @@ enum NotificationType: string
             self::PasswordResetOtp => ['name', 'code', 'ttl'],
             self::PasswordChanged => ['name', 'datetime'],
             self::WelcomeRegistration => ['name'],
+            self::ProspectRecovery => ['name'],
             self::SubscriptionActivated => ['name', 'plan'],
             self::SubscriptionDue => ['name', 'plan', 'due_date', 'amount'],
             self::SubscriptionPastDue => ['name', 'plan'],

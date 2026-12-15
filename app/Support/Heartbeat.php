@@ -44,6 +44,7 @@ class Heartbeat
         'billing:charge-renewals' => ['Card renewal charge', 7200, 'The only thing that renews a card subscription. Nothing else charges the stored card, so every card plan lapses silently without it.'],
         'apiway:renew' => ['API Way renewal', 7200, 'ProxyBR gives no grace period — a missed renewal is a permanent revoke.'],
         'apiway:sync' => ['API Way sync', 7200, 'Expires and releases instances whose subscription ended.'],
+        'prospects:send-recovery' => ['Prospect recovery', 7200, 'Writes to people who signed up a day ago and have not activated a plan. Without it they only hear from us if somebody sends the message by hand.'],
         'alerts:lead-summary' => ['Lead summary alerts', 7200, 'Sends the hourly and daily new-leads summaries people asked for on WhatsApp.'],
         'alerts:ads-summary' => ['Ads summary alerts', 7200, 'Sends the daily and weekly ad spend / ROAS summaries people asked for on WhatsApp.'],
         'meta-ads:sync' => ['Meta Ads sync', 7200, 'Reads what each connected ad account spent per ad. Without it ad spend and ROAS in Statistics stop moving.'],

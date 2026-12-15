@@ -21,6 +21,9 @@ class PlatformRbacSeeder extends Seeder
         // Correcting what a customer registered with — owner e-mail and
         // WhatsApp, billing name and tax document.
         'bo.customers.update',
+        // People who signed up and never activated a plan: the follow-up list,
+        // and writing to them on WhatsApp in the platform's name.
+        'bo.prospects.manage',
         'bo.users.view',
         // Rewriting a customer's e-mail or password is taking the account over,
         // so it is not something the read-only Users page grants.

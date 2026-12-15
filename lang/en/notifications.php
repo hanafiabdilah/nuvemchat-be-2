@@ -21,6 +21,8 @@ return [
 
     'welcome_registration' => 'Hi {{name}}! 👋 Your Chat Pingly account is ready. Choose a plan to get started.',
 
+    'prospect_recovery' => 'Hi {{name}}! 👋 This is the Chat Pingly team. You created your account but have not activated a plan yet. Do you have any questions, or would you like help getting started? Just reply to this message.',
+
     'subscription_activated' => 'Congratulations {{name}}! 🎉 Your {{plan}} subscription is active. Enjoy!',
 
     'subscription_due' => 'Hi {{name}}, your {{plan}} subscription is due on {{due_date}}. Amount: {{amount}}.',

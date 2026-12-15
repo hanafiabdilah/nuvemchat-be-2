@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Enums\Customer\CustomerCategory;
 use App\Services\Market\MarketDocuments;
 use App\Services\Market\MarketResolver;
 use Carbon\CarbonInterface;
@@ -36,6 +37,13 @@ class Tenant extends Model
         // The affiliator whose link this workspace signed up through. Written
         // once, at signup, never from a request body (not fillable).
         'referred_at' => 'datetime',
+        // Set by an admin in the Back Office (not fillable). Courtesy
+        // workspaces are left out of the platform's numbers — CountedCustomers.
+        'category' => CustomerCategory::class,
+    ];
+
+    protected $attributes = [
+        'category' => 'normal',
     ];
 
     /**
@@ -245,6 +253,12 @@ class Tenant extends Model
     public function referredBy()
     {
         return $this->belongsTo(Affiliate::class, 'referred_by_affiliate_id');
+    }
+
+    /** The follow-up of a workspace that signed up and never activated a plan. */
+    public function prospectRecovery()
+    {
+        return $this->hasOne(ProspectRecovery::class);
     }
 
     public function savedCards()

@@ -9,6 +9,7 @@ use App\Models\Conversation;
 use App\Models\Message;
 use App\Models\Tenant;
 use App\Support\AdminPeriod;
+use App\Support\CountedCustomers;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -64,12 +65,23 @@ class AdminConversationOverviewController extends Controller
         ]);
     }
 
+    /** @var list<int>|null */
+    private ?array $courtesyIds = null;
+
+    /** @return list<int> Workspaces the platform-wide figures leave out. */
+    private function courtesyIds(): array
+    {
+        return $this->courtesyIds ??= CountedCustomers::excludedIds();
+    }
+
     private function messages(AdminPeriod $period, ?int $tenantId)
     {
         return Message::query()
             ->join('conversations', 'messages.conversation_id', '=', 'conversations.id')
             ->join('connections', 'conversations.connection_id', '=', 'connections.id')
             ->when($tenantId, fn ($q) => $q->where('connections.tenant_id', $tenantId))
+            // Asked about by name, a courtesy workspace still answers.
+            ->unless($tenantId, fn ($q) => $q->whereNotIn('connections.tenant_id', $this->courtesyIds()))
             ->whereBetween('messages.created_at', [$period->from, $period->to]);
     }
 
@@ -78,6 +90,8 @@ class AdminConversationOverviewController extends Controller
         return Conversation::query()
             ->join('connections', 'conversations.connection_id', '=', 'connections.id')
             ->when($tenantId, fn ($q) => $q->where('connections.tenant_id', $tenantId))
+            // Asked about by name, a courtesy workspace still answers.
+            ->unless($tenantId, fn ($q) => $q->whereNotIn('connections.tenant_id', $this->courtesyIds()))
             ->whereExists(fn ($sub) => $sub->select(DB::raw(1))
                 ->from('messages')
                 ->whereColumn('messages.conversation_id', 'conversations.id'))

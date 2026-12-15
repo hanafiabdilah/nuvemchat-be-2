@@ -83,6 +83,8 @@ class AdminReportController extends Controller
             'tenant_id', 'owner', 'email', 'whatsapp', 'signed_up',
             'plan', 'subscription_status', 'users', 'connections',
             'contacts', 'conversations', 'lifetime_paid_brl',
+            // Last, so spreadsheets built on the columns above keep working.
+            'category',
         ]);
 
         Tenant::query()
@@ -114,6 +116,7 @@ class AdminReportController extends Controller
                         $tenant->contacts_count,
                         $tenant->conversations_count,
                         number_format((int) ($paid[$tenant->id] ?? 0) / 100, 2, '.', ''),
+                        $tenant->category->value,
                     ]);
                 }
             });

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Enums\Billing\BillingCycle;
 use App\Enums\Billing\PaymentMethod;
 use App\Enums\Billing\SubscriptionStatus;
+use App\Enums\Customer\CustomerCategory;
 use App\Exceptions\Billing\PaymentAlreadySettledException;
 use App\Http\Controllers\Api\Admin\Concerns\AdminListing;
 use App\Http\Controllers\Controller;
@@ -204,6 +205,8 @@ class AdminSubscriptionController extends Controller
             'plan_id' => ['nullable', 'exists:plans,id'],
             'ends_at' => ['nullable', 'date'],
             'note' => ['nullable', 'string', 'max:500'],
+            // Absent leaves the category as it is.
+            'courtesy' => ['sometimes', 'boolean'],
         ]);
 
         $plan = isset($validated['plan_id']) ? Plan::find($validated['plan_id']) : null;
@@ -216,6 +219,11 @@ class AdminSubscriptionController extends Controller
             $request->user(),
             $validated['note'] ?? null,
         );
+
+        if ($validated['courtesy'] ?? false) {
+            // Re-read: granting the plan wrote to this same row.
+            $tenant->refresh()->forceFill(['category' => CustomerCategory::Courtesy])->save();
+        }
 
         return (new SubscriptionResource($subscription->loadMissing('plan')))
             ->response()

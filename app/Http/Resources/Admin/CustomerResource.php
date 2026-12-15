@@ -21,6 +21,8 @@ class CustomerResource extends JsonResource
         return [
             'id' => $this->id,
             'market_code' => $this->market_code,
+            // normal | courtesy — courtesy is left out of the platform's numbers.
+            'category' => $this->category->value,
             'owner' => $this->whenLoaded('user', fn () => [
                 'id' => $this->user?->id,
                 'name' => $this->user?->name,

@@ -22,6 +22,8 @@ return [
 
     'welcome_registration' => 'Halo {{name}}! 👋 Akun Chat Pingly Anda berhasil dibuat. Pilih paket untuk mulai.',
 
+    'prospect_recovery' => 'Halo {{name}}! 👋 Kami dari tim Chat Pingly. Anda sudah membuat akun, tetapi belum mengaktifkan paket. Ada pertanyaan, atau butuh bantuan untuk memulai? Balas saja pesan ini.',
+
     'subscription_activated' => 'Selamat {{name}}! 🎉 Langganan paket {{plan}} Anda sudah aktif. Selamat bekerja!',
 
     'subscription_due' => 'Halo {{name}}, langganan {{plan}} Anda jatuh tempo pada {{due_date}}. Nominal: {{amount}}.',

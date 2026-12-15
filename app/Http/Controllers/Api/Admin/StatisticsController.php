@@ -7,30 +7,26 @@ use App\Enums\Billing\PaymentMethod;
 use App\Enums\Connection\Channel;
 use App\Enums\Connection\Status;
 use App\Http\Controllers\Controller;
-use App\Models\Connection;
-use App\Models\Contact;
-use App\Models\Conversation;
-use App\Models\Invoice;
-use App\Models\Tenant;
-use App\Models\User;
+use App\Support\CountedCustomers;
 use App\Support\GrowthStats;
 
 class StatisticsController extends Controller
 {
     /**
      * Platform analytics: totals, 12-month cumulative growth per entity,
-     * and channel/status breakdowns.
+     * and channel/status breakdowns. Courtesy workspaces are not in any of
+     * them; `totals.courtesy` says how many were left out.
      */
     public function index()
     {
-        $channels = Connection::selectRaw('channel, COUNT(*) as c')
+        $channels = CountedCustomers::connections()->selectRaw('channel, COUNT(*) as c')
             ->groupBy('channel')->get()
             ->map(fn ($r) => [
                 'channel' => $r->channel instanceof Channel ? $r->channel->value : $r->channel,
                 'count' => (int) $r->c,
             ])->values();
 
-        $statuses = Connection::selectRaw('status, COUNT(*) as c')
+        $statuses = CountedCustomers::connections()->selectRaw('status, COUNT(*) as c')
             ->groupBy('status')->get()
             ->map(fn ($r) => [
                 'status' => $r->status instanceof Status ? $r->status->value : $r->status,
@@ -40,17 +36,18 @@ class StatisticsController extends Controller
         return response()->json([
             'data' => [
                 'totals' => [
-                    'customers' => Tenant::count(),
-                    'users' => User::whereNotNull('tenant_id')->count(),
-                    'connections' => Connection::count(),
-                    'conversations' => Conversation::count(),
-                    'contacts' => Contact::count(),
+                    'customers' => CountedCustomers::tenants()->count(),
+                    'courtesy' => count(CountedCustomers::excludedIds()),
+                    'users' => CountedCustomers::users()->count(),
+                    'connections' => CountedCustomers::connections()->count(),
+                    'conversations' => CountedCustomers::conversations()->count(),
+                    'contacts' => CountedCustomers::contacts()->count(),
                 ],
                 'growth' => [
-                    'customers' => GrowthStats::cumulative(fn () => Tenant::query()),
-                    'users' => GrowthStats::cumulative(fn () => User::whereNotNull('tenant_id')),
-                    'connections' => GrowthStats::cumulative(fn () => Connection::query()),
-                    'conversations' => GrowthStats::cumulative(fn () => Conversation::query()),
+                    'customers' => GrowthStats::cumulative(fn () => CountedCustomers::tenants()),
+                    'users' => GrowthStats::cumulative(fn () => CountedCustomers::users()),
+                    'connections' => GrowthStats::cumulative(fn () => CountedCustomers::connections()),
+                    'conversations' => GrowthStats::cumulative(fn () => CountedCustomers::conversations()),
                 ],
                 'channels' => $channels,
                 'statuses' => $statuses,
@@ -64,7 +61,8 @@ class StatisticsController extends Controller
      * Net by construction: a refund flips the invoice `paid → refunded` in place,
      * so it drops out of these sums on its own — the `refunds` block below is for
      * visibility, not a second subtraction. Comped subscriptions raise no invoice
-     * and so contribute nothing, which is correct.
+     * and so contribute nothing, which is correct. Courtesy workspaces are left
+     * out even when they did pay for something — see CountedCustomers.
      *
      * Caveat: with no `refunded_at` column, a refund reduces the month the invoice
      * was *paid*, so a past month's figure can change retroactively.
@@ -80,7 +78,7 @@ class StatisticsController extends Controller
         $base = \App\Services\Money\MarketMoney::baseCurrency();
 
         // Qualified: by_plan joins subscriptions, which has its own `status`.
-        $paid = fn () => Invoice::query()
+        $paid = fn () => CountedCustomers::invoices()
             ->where('invoices.status', InvoiceStatus::Paid->value)
             ->where('invoices.currency', $base);
 
@@ -128,7 +126,7 @@ class StatisticsController extends Controller
                 'total' => (int) $r->total,
             ])->values();
 
-        $refunded = Invoice::query()
+        $refunded = CountedCustomers::invoices()
             ->where('status', InvoiceStatus::Refunded->value)
             ->where('currency', $base);
 
@@ -138,7 +136,7 @@ class StatisticsController extends Controller
                 // Money that arrived in another country's currency, each
                 // summed on its own. Empty until a second market is paid in —
                 // and never folded into the totals above.
-                'by_currency' => Invoice::query()
+                'by_currency' => CountedCustomers::invoices()
                     ->where('invoices.status', InvoiceStatus::Paid->value)
                     ->where('invoices.currency', '!=', $base)
                     ->selectRaw('currency, SUM(amount_cents) as total, COUNT(*) as invoices')

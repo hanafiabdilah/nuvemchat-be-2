@@ -30,6 +30,8 @@ return [
 
     'welcome_registration' => 'Olá {{name}}! 👋 Sua conta na Chat Pingly foi criada com sucesso. Escolha um plano para começar.',
 
+    'prospect_recovery' => 'Olá {{name}}! 👋 Aqui é da equipe da Chat Pingly. Vimos que você criou sua conta, mas ainda não ativou um plano. Ficou alguma dúvida ou quer ajuda para começar? É só responder esta mensagem.',
+
     'subscription_activated' => 'Parabéns {{name}}! 🎉 Sua assinatura do plano {{plan}} está ativa. Bom trabalho!',
 
     'subscription_due' => 'Olá {{name}}, sua assinatura {{plan}} vence em {{due_date}}. Valor: {{amount}}.',
