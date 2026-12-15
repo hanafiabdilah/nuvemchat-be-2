@@ -128,4 +128,12 @@ return [
         'chat_strict' => (bool) env('WEBHOOK_CHAT_STRICT', false),
     ],
 
+    'support_desk' => [
+        // Workspaces whose API key may READ their support queue through
+        // /api/v1/support-desk/* (comma-separated tenant ids). Every other key
+        // gets a 404: a workspace key was never able to read conversations, and
+        // keys already handed to integrators must not gain that silently.
+        'tenants' => array_values(array_filter(array_map('intval', explode(',', (string) env('SUPPORT_DESK_TENANTS', ''))))),
+    ],
+
 ];

@@ -122,6 +122,7 @@ use App\Http\Controllers\Api\TikTok\TikTokAccountController;
 use App\Http\Controllers\Api\TikTok\TikTokCommentController;
 use App\Http\Controllers\Api\TikTok\TikTokPostController;
 use App\Http\Controllers\Api\V1\IncidentController as V1IncidentController;
+use App\Http\Controllers\Api\V1\SupportDeskController as V1SupportDeskController;
 use App\Http\Controllers\Api\Youtube\YoutubeAccountController;
 use App\Http\Controllers\Api\Youtube\YoutubeCommentController;
 use App\Http\Controllers\Api\Youtube\YoutubePostController;
@@ -1408,6 +1409,12 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
 Route::prefix('/v1')->middleware([ApiKeyAuth::class, 'throttle:public-api'])->group(function () {
     Route::post('send-message', [SendMessageController::class, 'handle']);
     Route::get('connections', [V1ConnectionController::class, 'index']);
+
+    // Reading the support queue from the workspace's own back office (who is
+    // waiting, since when, and the last lines). Read-only, and only for the
+    // workspaces listed in services.support_desk.tenants — 404 for the rest.
+    Route::get('support-desk/conversations', [V1SupportDeskController::class, 'index']);
+    Route::get('support-desk/conversations/{id}', [V1SupportDeskController::class, 'show'])->whereNumber('id');
 
     // Incidents opened and closed from another system — the monitoring tool
     // that notices the outage first. Connections by public id (conn_…).
