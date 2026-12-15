@@ -368,6 +368,7 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
                 'sender_type' => SenderType::Incoming,
                 'message_type' => $messageType,
                 'body' => $this->getMessageBody($event),
+                'replied_message_id' => $this->repliedMessageId($conversation, $event),
                 'sent_at' => $this->getMessageSentAt($event),
                 'delivery_at' => $this->getMessageSentAt($event),
                 'meta' => $event,
@@ -482,15 +483,18 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
                 ]);
             }
 
+            // An echo can land on a row we already hold; a missing quote in it
+            // must not unlink one we stored.
             return $conversation->messages()->updateOrCreate(
                 ['external_id' => $messageId],
-                [
+                array_filter([
                     'sender_type' => SenderType::Outgoing,
                     'message_type' => $this->getMessageType($event),
                     'body' => $this->getMessageBody($event),
+                    'replied_message_id' => $this->repliedMessageId($conversation, $event),
                     'sent_at' => $this->getMessageSentAt($event),
                     'meta' => $event,
-                ],
+                ], fn ($value, $key) => $key !== 'replied_message_id' || $value !== null, ARRAY_FILTER_USE_BOTH),
             );
         });
 
@@ -616,6 +620,7 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
                     'sender_type' => SenderType::Outgoing,
                     'message_type' => $messageType,
                     'body' => $this->getMessageBody($event),
+                    'replied_message_id' => $this->repliedMessageId($conversation, $event),
                     'sent_at' => $this->getMessageSentAt($event),
                     'meta' => $event,
                 ]);
@@ -632,6 +637,7 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
                 'sender_type' => SenderType::Incoming,
                 'message_type' => $messageType,
                 'body' => $this->getMessageBody($event),
+                'replied_message_id' => $this->repliedMessageId($conversation, $event),
                 'sent_at' => $this->getMessageSentAt($event),
                 'delivery_at' => $this->getMessageSentAt($event),
                 'meta' => $event,
@@ -1272,6 +1278,72 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         return $event['Info']['ID'] ?? null;
     }
 
+    /**
+     * The id WhatsApp names when this message quotes an earlier one. whatsmeow
+     * puts `contextInfo.stanzaID` inside whichever node carries the content
+     * (extendedTextMessage, imageMessage, documentWithCaptionMessage.message
+     * .documentMessage, …), so the nodes are searched rather than listed.
+     */
+    public function quotedMessageExternalId(array $event): ?string
+    {
+        return $this->findStanzaId($event['Message'] ?? [], 0);
+    }
+
+    private function findStanzaId(array $node, int $depth): ?string
+    {
+        if ($depth > 3) {
+            return null;
+        }
+
+        foreach ($node as $key => $value) {
+            if (! is_array($value)) {
+                continue;
+            }
+
+            if ($key === 'contextInfo') {
+                $id = $value['stanzaID'] ?? $value['stanzaId'] ?? null;
+
+                if (is_string($id) && $id !== '') {
+                    return $id;
+                }
+
+                continue;
+            }
+
+            // A quoted message carries contextInfo of its own (the message it
+            // in turn quoted); that one is not ours.
+            if ($key === 'quotedMessage') {
+                continue;
+            }
+
+            if (($found = $this->findStanzaId($value, $depth + 1)) !== null) {
+                return $found;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The local row the quote points at, within this thread only (same rule as
+     * every other channel). A quote of something we never stored — a message
+     * from before the instance was linked, or from a closed earlier thread —
+     * stays unlinked rather than guessed.
+     */
+    private function repliedMessageId(Conversation $conversation, array $event): ?int
+    {
+        $externalId = $this->quotedMessageExternalId($event);
+
+        if ($externalId === null) {
+            return null;
+        }
+
+        return $conversation->messages()
+            ->where('external_id', $externalId)
+            ->orderBy('id')
+            ->value('id');
+    }
+
     public function getMessageBody(array $event): ?string
     {
         $m = $event['Message'] ?? [];
@@ -1641,7 +1713,12 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
                 return null;
             }
 
-            $row->update(['message_type' => $type, 'body' => $body, 'meta' => $meta]);
+            $row->update([
+                'message_type' => $type,
+                'body' => $body,
+                'replied_message_id' => $this->repliedMessageId($row->conversation, $meta),
+                'meta' => $meta,
+            ]);
 
             return $row;
         });
