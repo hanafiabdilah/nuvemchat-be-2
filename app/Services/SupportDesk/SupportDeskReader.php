@@ -11,6 +11,7 @@ use App\Models\Conversation;
 use App\Models\Message;
 use App\Services\AiAgentHub\AiAttachments;
 use App\Services\Contact\ContactIdentity;
+use App\Services\Webhook\Handlers\Chat\WhatsappApiwayHandler;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -45,12 +46,14 @@ class SupportDeskReader
 
     /**
      * @param  array<int, string>  $connectionIds  public ids; empty = every connection
+     * @param  array<int, int>  $ids  only these conversations; empty = all
      * @return Collection<int, array<string, mixed>>
      */
-    public function queue(int $tenantId, array $connectionIds, int $hours, int $limit): Collection
+    public function queue(int $tenantId, array $connectionIds, int $hours, int $limit, array $ids = []): Collection
     {
         $conversations = $this->scope($tenantId, $connectionIds)
             ->where('last_message_at', '>=', now()->subHours($hours))
+            ->when($ids !== [], fn (Builder $q) => $q->whereIn('id', $ids))
             // A closed thread only matters when it had been handed to a person:
             // the caller checks whether anybody answered before it was closed.
             ->where(fn (Builder $q) => $q->where('status', '!=', Status::Resolved)->orWhereNotNull('handoff_at'))
@@ -90,6 +93,48 @@ class SupportDeskReader
             ->all();
 
         return $this->present($conversation, $this->times([$conversation->id])->get($conversation->id)) + ['messages' => $lines];
+    }
+
+    /**
+     * What people wrote in one of the team's own WhatsApp groups, oldest first.
+     * `quoted_id` is WhatsApp's id of the message they answered, which is the
+     * id the sender of that message chose — how the caller knows what a reply
+     * is about.
+     *
+     * Without `$after` it returns no lines, only where the group stands now, so
+     * a caller starting up never replays old orders.
+     *
+     * @return array{data: array<int, array<string, mixed>>, meta: array{last_id: int}}
+     */
+    public function groupMessages(int $tenantId, string $jid, ?int $after, int $limit): array
+    {
+        $threads = Conversation::query()
+            ->where('external_id', $jid)
+            ->where('type', Type::Group)
+            ->whereIn('connection_id', Connection::where('tenant_id', $tenantId)->select('id'))
+            ->pluck('id');
+        $scope = fn (): Builder => $this->visible(Message::query())
+            ->whereIn('conversation_id', $threads)
+            ->where('sender_type', SenderType::Incoming);
+
+        if ($after === null) {
+            return ['data' => [], 'meta' => ['last_id' => (int) $scope()->max('id')]];
+        }
+
+        $lines = $scope()->where('id', '>', $after)->with('contact')->orderBy('id')->limit($limit)->get();
+        $handler = app(WhatsappApiwayHandler::class);
+
+        return [
+            'data' => $lines->map(fn (Message $m) => [
+                'id' => $m->id,
+                'at' => $this->iso($m->sent_at ?? $m->created_at),
+                'type' => $m->message_type?->value,
+                'text' => $this->text($m),
+                'author_phone' => $m->contact !== null ? (ContactIdentity::for($m->contact)['phone'] ?? null) : null,
+                'quoted_id' => $handler->quotedMessageExternalId((array) ($m->meta ?? [])),
+            ])->all(),
+            'meta' => ['last_id' => (int) ($lines->last()?->id ?? $after)],
+        ];
     }
 
     /** @param  array<int, string>  $connectionIds */

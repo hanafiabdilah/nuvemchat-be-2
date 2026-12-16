@@ -1411,10 +1411,13 @@ Route::prefix('/v1')->middleware([ApiKeyAuth::class, 'throttle:public-api'])->gr
     Route::get('connections', [V1ConnectionController::class, 'index']);
 
     // Reading the support queue from the workspace's own back office (who is
-    // waiting, since when, and the last lines). Read-only, and only for the
+    // waiting, since when, and the last lines), and only for the
     // workspaces listed in services.support_desk.tenants — 404 for the rest.
     Route::get('support-desk/conversations', [V1SupportDeskController::class, 'index']);
     Route::get('support-desk/conversations/{id}', [V1SupportDeskController::class, 'show'])->whereNumber('id');
+    // The team answering from that back office, and the group where its notices land.
+    Route::post('support-desk/conversations/{id}/messages', [V1SupportDeskController::class, 'reply'])->whereNumber('id');
+    Route::get('support-desk/groups/{jid}/messages', [V1SupportDeskController::class, 'groupMessages'])->where('jid', '[0-9\-]+@g\.us');
 
     // Incidents opened and closed from another system — the monitoring tool
     // that notices the outage first. Connections by public id (conn_…).

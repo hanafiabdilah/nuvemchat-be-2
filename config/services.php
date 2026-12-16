@@ -134,6 +134,11 @@ return [
         // gets a 404: a workspace key was never able to read conversations, and
         // keys already handed to integrators must not gain that silently.
         'tenants' => array_values(array_filter(array_map('intval', explode(',', (string) env('SUPPORT_DESK_TENANTS', ''))))),
+
+        // WhatsApp groups (full JID, …@g.us) whose messages that same key may
+        // read: the team's own notice group, where a person answers a notice.
+        // Any other group of the workspace stays unreadable from outside.
+        'groups' => array_values(array_filter(array_map('trim', explode(',', (string) env('SUPPORT_DESK_GROUPS', ''))))),
     ],
 
 ];
