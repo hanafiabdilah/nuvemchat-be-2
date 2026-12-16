@@ -172,10 +172,10 @@ it('reads what people wrote in the named group, and no other group', function ()
     $this->withHeaders($headers)->getJson($url)->assertOk()->assertJsonCount(0, 'data')->assertJsonPath('meta.last_id', $old->id);
 
     $line = deskLine(['conversation' => $thread], SenderType::Incoming, 'ok', 1, ['contact_id' => $person->id, 'meta' => [
-        'Message' => ['extendedTextMessage' => ['text' => 'ok', 'contextInfo' => ['stanzaID' => 'aviso-uuid', 'quotedMessage' => ['conversation' => 'aviso']]]],
+        'Message' => ['extendedTextMessage' => ['text' => 'ok', 'contextInfo' => ['stanzaID' => 'aviso-uuid', 'mentionedJID' => ['123456789012345@lid'], 'quotedMessage' => ['conversation' => 'aviso']]]],
     ]]);
     $row = $this->withHeaders($headers)->getJson($url.'?after='.$old->id)->assertOk()->assertJsonCount(1, 'data')->json('data.0');
 
-    expect($row)->toMatchArray(['id' => $line->id, 'text' => 'ok', 'author_phone' => '5554999990000', 'quoted_id' => 'aviso-uuid']);
+    expect($row)->toMatchArray(['id' => $line->id, 'text' => 'ok', 'author_phone' => '5554999990000', 'quoted_id' => 'aviso-uuid', 'mentions' => ['123456789012345@lid'], 'quoted_text' => 'aviso']);
     $this->withHeaders($headers)->getJson('/api/v1/support-desk/groups/222@g.us/messages')->assertNotFound();
 });

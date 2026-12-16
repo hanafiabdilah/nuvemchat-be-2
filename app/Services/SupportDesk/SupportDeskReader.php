@@ -132,8 +132,31 @@ class SupportDeskReader
                 'text' => $this->text($m),
                 'author_phone' => $m->contact !== null ? (ContactIdentity::for($m->contact)['phone'] ?? null) : null,
                 'quoted_id' => $handler->quotedMessageExternalId((array) ($m->meta ?? [])),
-            ])->all(),
+            ] + $this->groupContext((array) data_get($m->meta, 'Message', [])))->all(),
             'meta' => ['last_id' => (int) ($lines->last()?->id ?? $after)],
+        ];
+    }
+
+    /**
+     * Who the line marks (the ids WhatsApp uses in the group) and what it quotes.
+     *
+     * @return array{mentions: list<string>, quoted_text: string|null}
+     */
+    protected function groupContext(array $message): array
+    {
+        $context = [];
+        foreach ($message as $node) {
+            if (is_array($node) && is_array($node['contextInfo'] ?? null)) {
+                $context = $node['contextInfo'];
+                break;
+            }
+        }
+        $quoted = (array) ($context['quotedMessage'] ?? []);
+        $text = $quoted['conversation'] ?? data_get($quoted, 'extendedTextMessage.text') ?? data_get($quoted, 'imageMessage.caption');
+
+        return [
+            'mentions' => array_values(array_filter((array) ($context['mentionedJID'] ?? $context['mentionedJid'] ?? []), 'is_string')),
+            'quoted_text' => is_string($text) && trim($text) !== '' ? mb_substr($text, 0, 1500) : null,
         ];
     }
 
