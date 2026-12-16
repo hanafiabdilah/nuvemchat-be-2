@@ -586,7 +586,12 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         SyncContactPhoto::dispatchIfStale($groupContact, $connection);
         SyncGroupMetadata::dispatchIfStale($groupContact, $connection);
 
-        if ($groupContact->isRemovedGroup()) {
+        // The workspace's own notice group is usually taken off the inbox, yet its
+        // back office still has to read who answered a notice there
+        // (SupportDeskReader::groupMessages): stored, and kept off every panel.
+        $storedQuietly = $groupContact->isRemovedGroup() && ! $isFromMe && $this->isSupportDeskGroup($connection, $groupJid);
+
+        if ($groupContact->isRemovedGroup() && ! $storedQuietly) {
             Log::info('WhatsappApiwayHandler: dropping message from a removed group', [
                 'connection_id' => $connection->id,
                 'group_jid' => $groupJid,
@@ -644,7 +649,7 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
             ]);
         }));
 
-        if (! $message) {
+        if (! $message || $storedQuietly) {
             return;
         }
 
@@ -656,6 +661,13 @@ class WhatsappApiwayHandler implements ChatHandlerInterface, DownloadsInboundMed
         broadcast(new ConversationUpdated($message->conversation->load('contact')));
 
         // No flow automation in groups (also guarded in FlowExecutor).
+    }
+
+    /** A group the workspace's own back office reads through the public API. */
+    private function isSupportDeskGroup(Connection $connection, string $groupJid): bool
+    {
+        return in_array($groupJid, (array) config('services.support_desk.groups'), true)
+            && in_array((int) $connection->tenant_id, (array) config('services.support_desk.tenants'), true);
     }
 
     /**

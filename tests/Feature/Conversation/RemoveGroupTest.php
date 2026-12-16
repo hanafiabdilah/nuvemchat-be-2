@@ -4,7 +4,9 @@ use App\Enums\Connection\Channel;
 use App\Enums\Connection\Status as ConnectionStatus;
 use App\Enums\Message\MessageType;
 use App\Enums\Message\SenderType;
+use App\Events\ConversationUpdated;
 use App\Events\GroupRemoved;
+use App\Events\MessageReceived;
 use App\Jobs\SyncContactPhoto;
 use App\Jobs\SyncGroupMetadata;
 use App\Models\Connection;
@@ -154,6 +156,32 @@ test('an api way message from a removed group is dropped while name and photo ke
     // The two lookups that keep a removed group correctly labelled still run.
     Queue::assertPushed(SyncGroupMetadata::class, fn ($job) => $job->contact->id === $group->id);
     Queue::assertPushed(SyncContactPhoto::class, fn ($job) => $job->contact->id === $group->id);
+});
+
+test('the notice group read by the back office is stored while removed, and stays off every panel', function () {
+    Event::fake();
+    Queue::fake();
+    $user = removeGroupUser();
+    $connection = removeGroupConnection($user, Channel::WhatsappApiway);
+    config(['services.support_desk.tenants' => [$user->tenant_id], 'services.support_desk.groups' => [RG_WA_GROUP_JID]]);
+
+    (new WhatsappApiwayHandler)->handle($connection, apiwayRemoveGroupPayload());
+    $group = Contact::where('is_group', true)->firstOrFail();
+    $group->update(['group_removed_at' => now()]);
+    Event::fake();
+
+    (new WhatsappApiwayHandler)->handle($connection, apiwayRemoveGroupPayload('MSG-2'));
+
+    expect(Message::where('external_id', 'MSG-2')->exists())->toBeTrue()
+        ->and($group->fresh()->isRemovedGroup())->toBeTrue();
+    Event::assertNotDispatched(MessageReceived::class);
+    Event::assertNotDispatched(ConversationUpdated::class);
+    $this->actingAs($user, 'sanctum')->getJson('/api/conversations')->assertOk()->assertJsonCount(0, 'data');
+
+    // Another workspace with the same group keeps the plain rule.
+    config(['services.support_desk.tenants' => [$user->tenant_id + 1]]);
+    (new WhatsappApiwayHandler)->handle($connection, apiwayRemoveGroupPayload('MSG-3'));
+    expect(Message::where('external_id', 'MSG-3')->exists())->toBeFalse();
 });
 
 test('a removed group disappears from the conversation list and comes back on restore', function () {
