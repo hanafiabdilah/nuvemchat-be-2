@@ -105,3 +105,30 @@ test('older leads are filled from their timeline, once', function () {
     $this->artisan('crm:backfill-lead-contacted-at')->expectsOutputToContain('Filled 0 leads.')->assertSuccessful();
     expect(DB::table('crm_leads')->whereNotNull('contacted_at')->count())->toBe(1);
 });
+
+test('the list orders by a clicked column, with empty values last either way', function () {
+    $user = contactedUser();
+    $colleague = CrmFixtures::user(CrmFixtures::SALES, $user->tenant, 'Bruno');
+    $customer = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Marta', 'status' => 'new']);
+    $make = fn (string $title, array $extra) => Lead::create(['tenant_id' => $user->tenant_id, 'customer_id' => $customer->id, 'title' => $title, 'status' => 'new', ...$extra])->id;
+
+    $early = $make('Beta', ['contacted_at' => '2026-12-01 10:00:00', 'value_cents' => 5000, 'score' => 40, 'owner_user_id' => $colleague->id]);
+    $late = $make('Alfa', ['contacted_at' => '2026-12-09 10:00:00', 'value_cents' => 900, 'score' => 80, 'owner_user_id' => $user->id]);
+    $never = $make('Gama', ['score' => 10]);
+
+    $ids = fn (array $query) => $this->actingAs($user)->getJson('/api/leads?'.http_build_query($query))->assertOk()->json('data.*.id');
+
+    expect($ids([]))->toBe([$never, $late, $early])
+        ->and($ids(['sort' => 'contacted', 'direction' => 'desc']))->toBe([$late, $early, $never])
+        ->and($ids(['sort' => 'contacted', 'direction' => 'asc']))->toBe([$early, $late, $never])
+        ->and($ids(['sort' => 'title', 'direction' => 'asc']))->toBe([$late, $early, $never])
+        ->and($ids(['sort' => 'value', 'direction' => 'desc']))->toBe([$early, $late, $never])
+        ->and($ids(['sort' => 'value', 'direction' => 'asc']))->toBe([$late, $early, $never])
+        ->and($ids(['sort' => 'score', 'direction' => 'desc']))->toBe([$late, $early, $never])
+        ->and($ids(['sort' => 'created', 'direction' => 'asc']))->toBe([$early, $late, $never])
+        // Ana before Bruno; nobody in charge last.
+        ->and($ids(['sort' => 'owner', 'direction' => 'asc']))->toBe([$late, $early, $never])
+        ->and($ids(['sort' => 'owner', 'direction' => 'desc']))->toBe([$early, $late, $never]);
+
+    $this->actingAs($user)->getJson('/api/leads?sort=custom_fields')->assertJsonValidationErrors('sort');
+});

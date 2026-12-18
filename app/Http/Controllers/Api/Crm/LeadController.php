@@ -8,6 +8,7 @@ use App\Http\Resources\Crm\CrmPresenter;
 use App\Models\CrmActivity;
 use App\Models\CrmTask;
 use App\Models\Lead;
+use App\Models\User;
 use App\Services\Crm\CustomFieldFilter;
 use App\Services\Crm\CustomFields;
 use App\Services\Crm\NextTasks;
@@ -20,6 +21,9 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 /** CRM › Leads. */
 class LeadController extends Controller
 {
+    /** The columns the list can be ordered by: the lead's own, not fields read from elsewhere. */
+    public const SORTS = ['title', 'value', 'score', 'created', 'owner', 'contacted'];
+
     public function __construct(
         private readonly LeadService $leads,
     ) {}
@@ -35,6 +39,9 @@ class LeadController extends Controller
             // A group id, or `none` for leads outside every group.
             'group' => ['nullable', 'string', 'max:20'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+            // A column header clicked; absent = newest first.
+            'sort' => ['nullable', Rule::in(self::SORTS)],
+            'direction' => ['nullable', Rule::in(['asc', 'desc'])],
             // The workspace's own fields: the lead's, and the person's it is
             // linked to (both are columns of this list). See CustomFieldFilter.
             ...CustomFieldFilter::rules('custom'),
@@ -69,7 +76,7 @@ class LeadController extends Controller
                     default => $q->where('owner_user_id', (int) $owner),
                 };
             })
-            ->orderByDesc('id')
+            ->tap(fn (Builder $q) => self::sort($q, $data['sort'] ?? null, $data['direction'] ?? 'desc'))
             ->paginate($data['per_page'] ?? 50);
 
         $nextTasks = NextTasks::forLeads(collect($page->items())->pluck('id'));
@@ -140,5 +147,28 @@ class LeadController extends Controller
         }
 
         return $lead;
+    }
+
+    /**
+     * Order the page by one column. Leads with nothing in it (never contacted,
+     * no value, nobody in charge) go last whichever way it is read, and the id
+     * keeps pages from overlapping when values tie.
+     */
+    private static function sort(Builder $query, ?string $sort, string $direction): void
+    {
+        $direction = $direction === 'asc' ? 'asc' : 'desc';
+
+        match ($sort) {
+            'title' => $query->orderBy('crm_leads.title', $direction),
+            'score' => $query->orderBy('crm_leads.score', $direction),
+            'created' => $query->orderBy('crm_leads.id', $direction),
+            'value' => $query->orderByRaw('crm_leads.value_cents IS NULL')->orderBy('crm_leads.value_cents', $direction),
+            'contacted' => $query->orderByRaw('crm_leads.contacted_at IS NULL')->orderBy('crm_leads.contacted_at', $direction),
+            'owner' => $query->orderByRaw('crm_leads.owner_user_id IS NULL')
+                ->orderBy(User::query()->select('name')->whereColumn('users.id', 'crm_leads.owner_user_id'), $direction),
+            default => null,
+        };
+
+        $query->orderBy('crm_leads.id', $sort === 'created' ? $direction : 'desc');
     }
 }
