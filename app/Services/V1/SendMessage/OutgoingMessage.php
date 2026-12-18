@@ -11,7 +11,8 @@ use Illuminate\Validation\ValidationException;
 
 /**
  * What one call to POST /v1/send-message asks to send: a text, or a file
- * named by URL with an optional caption — a sticker is one more kind of file.
+ * named by URL with an optional caption — a sticker is one more kind of file —
+ * or, on WhatsApp Official, an approved message template.
  *
  * Every channel's handler reads its message through here, so the shape of the
  * body — `type`, `message`, `media_url`, `filename` — and what each channel can
@@ -27,7 +28,14 @@ use Illuminate\Validation\ValidationException;
 final class OutgoingMessage
 {
     /** What `type` accepts. Absent means text — how every integration written before media read. */
-    public const TYPES = ['text', 'image', 'video', 'audio', 'document', 'sticker'];
+    public const TYPES = ['text', 'image', 'video', 'audio', 'document', 'sticker', 'template'];
+
+    /**
+     * Channels that send an approved template. Templates are a Cloud API
+     * concept: they are the only way WhatsApp Official lets a business write
+     * first, or again after 24 hours of silence — a plain text there is refused.
+     */
+    public const TEMPLATE_CHANNELS = [Channel::WhatsappOfficial];
 
     /**
      * The one format a sticker can travel in on every channel that sends one:
@@ -37,11 +45,19 @@ final class OutgoingMessage
      */
     public const STICKER_EXTENSION = 'webp';
 
+    /**
+     * @param  array{name: string, language: string, components?: array<int, mixed>}|null  $template
+     * @param  string|null  $assignTo  `assign_to` as the caller wrote it: the e-mail
+     *                                 or id of the workspace user the thread goes to.
+     *                                 Read by SentMessageRecorder through ApiAssignee.
+     */
     private function __construct(
         public readonly string $type,
         public readonly ?string $text,
         public readonly ?OutboundMedia $media,
         private readonly ?string $filenameOverride,
+        public readonly ?array $template = null,
+        public readonly ?string $assignTo = null,
     ) {}
 
     /**
@@ -102,27 +118,52 @@ final class OutgoingMessage
     {
         $type = $data['type'] ?? 'text';
         $isText = $type === 'text';
+        $isTemplate = $type === 'template';
+        $assignTo = isset($data['assign_to']) && is_scalar($data['assign_to']) && trim((string) $data['assign_to']) !== ''
+            ? trim((string) $data['assign_to'])
+            : null;
 
         validator($data, $recipientRules + [
             // Required as soon as a file is named: a media_url sent without it
             // would otherwise be read as a text and the file silently dropped.
             'type' => ['nullable', 'string', 'required_with:media_url', Rule::in(self::TYPES)],
-            'message' => ['nullable', 'string', Rule::requiredIf($isText)],
+            // A template's wording is the one Meta approved; a `message` next
+            // to it would be text the customer never sees.
+            'message' => ['nullable', 'string', Rule::requiredIf($isText), Rule::prohibitedIf($isTemplate)],
             'media_url' => [
                 'nullable',
                 'string',
                 'max:2048',
                 'url:http,https',
-                Rule::requiredIf(! $isText),
-                // Only when `type` says text out loud — a missing `type` is
-                // already reported above, once.
-                Rule::prohibitedIf(($data['type'] ?? null) === 'text'),
+                Rule::requiredIf(! $isText && ! $isTemplate),
+                // Only when `type` says text or template out loud — a missing
+                // `type` is already reported above, once.
+                Rule::prohibitedIf(in_array($data['type'] ?? null, ['text', 'template'], true)),
             ],
             'filename' => ['nullable', 'string', 'max:150'],
+            'template' => ['nullable', 'array', Rule::requiredIf($isTemplate), Rule::prohibitedIf(! $isTemplate)],
+            'template.name' => ['required_with:template', 'string', 'max:512'],
+            'template.language' => ['required_with:template', 'string', 'max:15'],
+            'template.components' => ['nullable', 'array'],
+            'assign_to' => ['nullable', 'max:255'],
         ])->validate();
 
         if ($isText) {
-            return new self('text', $data['message'], null, null);
+            return new self('text', $data['message'], null, null, assignTo: $assignTo);
+        }
+
+        if ($isTemplate) {
+            if (! in_array($channel, self::TEMPLATE_CHANNELS, true)) {
+                throw ValidationException::withMessages([
+                    'type' => 'O '.self::channelLabel($channel).' não envia template. Templates são do WhatsApp Oficial; aqui envie type text.',
+                ]);
+            }
+
+            return new self('template', null, null, null, array_filter([
+                'name' => (string) $data['template']['name'],
+                'language' => (string) $data['template']['language'],
+                'components' => ! empty($data['template']['components']) ? array_values($data['template']['components']) : null,
+            ], fn ($value) => $value !== null), $assignTo);
         }
 
         $label = self::channelLabel($channel);
@@ -164,12 +205,32 @@ final class OutgoingMessage
 
         $filename = isset($data['filename']) ? trim(basename(str_replace('\\', '/', $data['filename']))) : null;
 
-        return new self($type, $caption, $media, $filename !== '' ? $filename : null);
+        return new self($type, $caption, $media, $filename !== '' ? $filename : null, assignTo: $assignTo);
     }
 
     public function isText(): bool
     {
         return $this->type === 'text';
+    }
+
+    public function isTemplate(): bool
+    {
+        return $this->type === 'template';
+    }
+
+    /**
+     * The template as the Cloud API takes it: `language` is an object there,
+     * a plain code in our body.
+     *
+     * @return array<string, mixed>
+     */
+    public function templatePayload(): array
+    {
+        return array_filter([
+            'name' => $this->template['name'],
+            'language' => ['code' => $this->template['language']],
+            'components' => $this->template['components'] ?? null,
+        ], fn ($value) => $value !== null);
     }
 
     public function messageType(): MessageType
@@ -180,7 +241,7 @@ final class OutgoingMessage
     /** The text that rides with the file, if any. */
     public function caption(): ?string
     {
-        return $this->isText() ? null : $this->text;
+        return $this->isText() || $this->isTemplate() ? null : $this->text;
     }
 
     public function url(): string
@@ -241,6 +302,7 @@ final class OutgoingMessage
             'audio' => 'áudio',
             'document' => 'documento',
             'sticker' => 'figurinha',
+            'template' => 'template',
             default => $type,
         };
     }

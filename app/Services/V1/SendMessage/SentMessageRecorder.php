@@ -5,14 +5,19 @@ namespace App\Services\V1\SendMessage;
 use App\Enums\Broadcast\AddressType;
 use App\Enums\Connection\Channel;
 use App\Enums\Conversation\Status;
+use App\Enums\Message\MessageType;
 use App\Enums\Message\SenderType;
 use App\Events\ConversationUpdated;
 use App\Events\MessageReceived;
 use App\Models\Connection;
 use App\Models\Contact;
+use App\Models\Conversation;
 use App\Models\Message;
+use App\Models\User;
+use App\Observers\ConversationObserver;
 use App\Services\Conversation\OutboundConversationResolver;
 use App\Services\Message\ApiwaySendQueue;
+use App\Services\Message\TemplateBody;
 use App\Support\PhoneVariants;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -42,6 +47,14 @@ use Illuminate\Support\Facades\Log;
  * FlowRunner::opensThread does not count these messages as somebody having
  * already spoken to them.
  *
+ * Unless the caller names a person (`assign_to`, see ApiAssignee): then the
+ * send is that person's, as if they had typed it — a new thread opens Active
+ * in their name, an unassigned Pending one is picked up exactly as "Aceitar"
+ * would, and the bubble carries them as its sender. The answer then reaches
+ * them and not the flow, which is the point: a salesperson's first message
+ * to a lost customer should not be answered by the menu. A thread somebody
+ * else owns, or the AI is working, is still left where it is.
+ *
  * Never throws: the message is already on the customer's phone, and an error
  * here would invite the caller to send it again.
  */
@@ -51,6 +64,23 @@ final class SentMessageRecorder
     public const META_KEY = 'sent_via';
 
     public const VIA_API = 'api';
+
+    /** Where the WhatsApp handlers put summary() in what they return, for the controller's answer. */
+    public const RESULT_KEY = '_pingly';
+
+    /**
+     * What the caller is told about the thread its message landed in.
+     *
+     * @return array{conversation_id: int|null, message_id: int|null, assigned_user_id: int|null}
+     */
+    public static function summary(?Message $message): array
+    {
+        return [
+            'conversation_id' => $message?->conversation_id,
+            'message_id' => $message?->id,
+            'assigned_user_id' => $message?->conversation?->user_id,
+        ];
+    }
 
     /**
      * @param  string  $phone  The recipient as WhatsApp knows them. The Cloud API
@@ -69,6 +99,9 @@ final class SentMessageRecorder
     ): ?Message {
         $phone = AddressType::Phone->normalize($phone);
         $messageId = $messageId !== '' ? $messageId : null;
+        $assignee = $outgoing->assignTo !== null ? ApiAssignee::resolve((int) $connection->tenant_id, $outgoing->assignTo) : null;
+        // Read before the lock: it may ask Meta for the WABA's templates.
+        $template = $outgoing->isTemplate() ? self::describeTemplate($connection, $outgoing) : null;
 
         if (! AddressType::Phone->isValid($phone)) {
             Log::warning('V1 send message: sent, but the recipient is not a phone number we can file it under', [
@@ -82,9 +115,9 @@ final class SentMessageRecorder
         try {
             // Two sends to a new number in the same moment (a text and its
             // image, fired in parallel) would otherwise open two threads.
-            $message = Cache::lock("v1-send-message:{$connection->id}:{$phone}", 10)
+            [$message, $note] = Cache::lock("v1-send-message:{$connection->id}:{$phone}", 10)
                 ->block(5, fn () => DB::transaction(
-                    fn () => self::store($connection, $phone, $outgoing, $messageId, $response)
+                    fn () => self::store($connection, $phone, $outgoing, $messageId, $response, $assignee, $template)
                 ));
         } catch (\Throwable $th) {
             Log::error('V1 send message: sent, but could not be recorded in the inbox', [
@@ -104,6 +137,10 @@ final class SentMessageRecorder
                 ApiwaySendQueue::track($message, $connection);
             }
 
+            if ($note !== null) {
+                self::quietly(fn () => broadcast(new MessageReceived($note)));
+            }
+
             self::quietly(fn () => broadcast(new MessageReceived($message)));
             self::quietly(fn () => broadcast(new ConversationUpdated($message->conversation->load('contact'))));
         }
@@ -111,30 +148,93 @@ final class SentMessageRecorder
         return $message;
     }
 
+    /**
+     * What the customer read, the way the dashboard's own template sender
+     * records it (TemplateBody): the approved body with its values filled in,
+     * and the buttons as an interactive bubble. Falls back to the template's
+     * name — never throws, the message is already on their phone.
+     *
+     * @return array{body: string, meta: array<string, mixed>}
+     */
+    private static function describeTemplate(Connection $connection, OutgoingMessage $outgoing): array
+    {
+        $payload = $outgoing->templatePayload();
+        $described = ['body' => null, 'interactive' => null];
+
+        try {
+            $described = app(TemplateBody::class)->describe(
+                $connection,
+                $outgoing->template['name'],
+                $outgoing->template['language'],
+                $outgoing->template['components'] ?? null,
+            );
+        } catch (\Throwable $th) {
+            Log::warning('V1 send message: template sent, but its wording could not be read', [
+                'connection_id' => $connection->id,
+                'error' => $th->getMessage(),
+            ]);
+        }
+
+        return [
+            'body' => $described['body'] ?? $outgoing->template['name'],
+            'meta' => array_filter([
+                'template' => $payload,
+                'interactive' => $described['interactive'] ?? null,
+            ], fn ($value) => $value !== null),
+        ];
+    }
+
+    /**
+     * @param  array{body: string, meta: array<string, mixed>}|null  $template
+     * @return array{0: Message|null, 1: Message|null}  The message, and the
+     *                                                  "took this conversation" note when one was written.
+     */
     private static function store(
         Connection $connection,
         string $phone,
         OutgoingMessage $outgoing,
         ?string $messageId,
         array $response,
-    ): ?Message {
+        ?User $assignee = null,
+        ?array $template = null,
+    ): array {
         if ($messageId !== null && self::alreadyRecorded($connection, $messageId)) {
-            return null;
+            return [null, null];
         }
 
         $contact = self::contactFor($connection, $phone);
 
         // Never null on WhatsApp: the thread's address is the phone number itself.
-        $conversation = app(OutboundConversationResolver::class)->resolve(
+        $resolved = app(OutboundConversationResolver::class)->resolve(
             $connection,
             $contact,
+            assignedUserId: $assignee?->id,
             // A thread already open is somebody's work in progress — an agent's,
             // or the AI's mid-turn — and the API adds to it without moving it.
             activateOnReuse: false,
-            createAs: Status::Pending,
-        )->conversation;
+            createAs: $assignee ? Status::Active : Status::Pending,
+        );
+        $conversation = $resolved->conversation;
+
+        $assigned = $assignee !== null
+            && ($resolved->wasCreated || self::pickUp($conversation, $assignee));
+
+        // Written before the message, so the inbox row ends on the message
+        // itself and not on the note.
+        $note = $assigned ? $conversation->messages()->create([
+            'sender_type' => SenderType::Outgoing,
+            'message_type' => MessageType::Info,
+            // The same note, code and copy as "Aceitar": it is the same event.
+            'body' => $assignee->name.' took this conversation.',
+            'sent_at' => now(),
+            'meta' => ['info' => ['code' => 'conversation_assigned', 'params' => ['to' => $assignee->name]], self::META_KEY => self::VIA_API],
+        ]) : null;
 
         $meta = $response + [self::META_KEY => self::VIA_API];
+
+        if ($template !== null) {
+            $meta = $template['meta'] + $meta;
+        }
 
         // Where the document bubble and "save file" read the name from (see
         // MessageResource::getFilenameMeta); the URL's last segment is often
@@ -143,17 +243,51 @@ final class SentMessageRecorder
             $meta['filename'] = $outgoing->filename();
         }
 
-        return $conversation->messages()->create([
+        $message = $conversation->messages()->create([
             'external_id' => $messageId,
             'sender_type' => SenderType::Outgoing,
             'message_type' => $outgoing->messageType(),
-            'body' => $outgoing->isText() ? $outgoing->text : $outgoing->caption(),
+            'body' => match (true) {
+                $outgoing->isText() => $outgoing->text,
+                $outgoing->isTemplate() => $template['body'] ?? $outgoing->template['name'],
+                default => $outgoing->caption(),
+            },
             // The caller's URL, as Telegram's API sends and the dashboard's
             // by-URL sends store it: nothing was downloaded to keep a copy of.
-            'attachment' => $outgoing->isText() ? null : $outgoing->url(),
+            'attachment' => $outgoing->isText() || $outgoing->isTemplate() ? null : $outgoing->url(),
             'sent_at' => now(),
             'meta' => $meta,
+            // Only when the thread is theirs: a send added to somebody else's
+            // conversation is not signed with a third person's name.
+            'sent_by_user_id' => $assigned || ($assignee && (int) $conversation->user_id === (int) $assignee->id) ? $assignee->id : null,
         ]);
+
+        return [$message, $note];
+    }
+
+    /**
+     * An unassigned thread in the Pending queue becomes the assignee's, under
+     * the same row lock "Aceitar" takes (ConversationController::applyAccept).
+     * Anything else — another agent's, the AI's — is not ours to move.
+     */
+    private static function pickUp(Conversation $conversation, User $assignee): bool
+    {
+        $locked = Conversation::query()->lockForUpdate()->find($conversation->id);
+
+        if (! $locked || $locked->status !== Status::Pending || $locked->user_id !== null) {
+            return false;
+        }
+
+        // The note store() writes names who picked it up, which the automatic
+        // "pending → active" one only implies — as in applyAccept.
+        ConversationObserver::withoutStatusNote(fn () => $locked->update([
+            'user_id' => $assignee->id,
+            'status' => Status::Active,
+            'needs_human' => false,
+        ]));
+        $conversation->setRawAttributes($locked->getAttributes(), true);
+
+        return true;
     }
 
     /** A retry the channel deduplicated, or a row an echo got to first. */

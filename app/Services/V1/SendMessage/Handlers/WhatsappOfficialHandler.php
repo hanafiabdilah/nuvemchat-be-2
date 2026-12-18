@@ -49,7 +49,7 @@ class WhatsappOfficialHandler implements SendMessageHandlerInterface
 
             // Filed under the number Meta resolved `to` into — the spelling its
             // webhook uses when they answer — not the one the caller typed.
-            SentMessageRecorder::whatsapp(
+            $recorded = SentMessageRecorder::whatsapp(
                 $connection,
                 (string) ($responseArray['contacts'][0]['wa_id'] ?? $data['to']),
                 $outgoing,
@@ -57,7 +57,7 @@ class WhatsappOfficialHandler implements SendMessageHandlerInterface
                 $responseArray,
             );
 
-            return $responseArray;
+            return $responseArray + [SentMessageRecorder::RESULT_KEY => SentMessageRecorder::summary($recorded)];
         } catch (\Throwable $th) {
             Log::error('WhatsappOfficialHandler: Failed to send message', [
                 'error' => $th->getMessage(),
@@ -76,6 +76,10 @@ class WhatsappOfficialHandler implements SendMessageHandlerInterface
     {
         if ($outgoing->isText()) {
             return ['type' => 'text', 'text' => ['body' => $outgoing->text]];
+        }
+
+        if ($outgoing->isTemplate()) {
+            return ['type' => 'template', 'template' => $outgoing->templatePayload()];
         }
 
         $media = ['link' => $outgoing->url()];

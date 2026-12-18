@@ -62,9 +62,9 @@ class WhatsappApiwayHandler implements SendMessageHandlerInterface
                 'response' => $responseArray,
             ]);
 
-            SentMessageRecorder::whatsapp($connection, $data['phone'], $outgoing, $messageId, $responseArray);
+            $recorded = SentMessageRecorder::whatsapp($connection, $data['phone'], $outgoing, $messageId, $responseArray);
 
-            return $responseArray;
+            return $responseArray + [SentMessageRecorder::RESULT_KEY => SentMessageRecorder::summary($recorded)];
         } catch (\Throwable $th) {
             Log::error('WhatsappApiwayHandler: Failed to send message', [
                 'error' => $th->getMessage(),
