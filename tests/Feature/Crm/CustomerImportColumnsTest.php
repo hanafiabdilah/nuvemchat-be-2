@@ -127,3 +127,64 @@ test('a preview alone remembers nothing', function () {
 
     expect(DB::table('crm_import_columns')->count())->toBe(0);
 });
+
+test('a column that fed two fields remembers both, so the next file keeps its name and phone', function () {
+    $user = importColumnsUser();
+    $this->actingAs($user)->postJson('/api/crm/custom-fields', ['entity' => 'customer', 'label' => 'Telefone fixo', 'type' => 'text'])->assertCreated();
+    $key = CrmCustomField::value('key');
+
+    $csv = "Nome,Telefone,Status\nAna,11999990001,Ativo\nBeto,11999990002,Ativo\n";
+    $first = importColumnsPreview($this, $user, $csv);
+    expect($first['mapping']['phone'])->toBe(1);
+
+    // Telefone goes to the phone and to "Telefone fixo"; Nome only to the name.
+    importColumnsCommit($this, $user, $first, [...$first['mapping'], 'custom.'.$key => 1]);
+
+    expect(DB::table('crm_import_columns')->where('header', 'telefone')->orderBy('field')->pluck('field')->all())
+        ->toBe(['custom.'.$key, 'phone']);
+
+    $again = importColumnsPreview($this, $user, "Status,Telefone,Nome\nAtivo,11999990003,Caio\n");
+
+    expect($again['mapping']['phone'])->toBe(1)
+        ->and($again['mapping']['custom.'.$key])->toBe(1)
+        ->and($again['mapping']['name'])->toBe(2)
+        ->and($again['remembered'])->toContain('phone', 'custom.'.$key, 'name');
+});
+
+test('a remembered choice the column\'s values no longer fit is passed over, and the column guessed anew', function () {
+    $user = importColumnsUser();
+    $now = now();
+    // What an import made before this fix could leave behind: the names column
+    // remembered as the phone, the phones column as the e-mail.
+    DB::table('crm_import_columns')->insert([
+        ['tenant_id' => $user->tenant_id, 'entity' => 'customer', 'header' => 'nome', 'field' => 'phone', 'created_at' => $now, 'updated_at' => $now],
+        ['tenant_id' => $user->tenant_id, 'entity' => 'customer', 'header' => 'celular', 'field' => 'email', 'created_at' => $now, 'updated_at' => $now],
+    ]);
+
+    $preview = importColumnsPreview($this, $user, "Nome,Celular\nAna,11999990001\nBeto,11999990002\n");
+
+    expect($preview['mapping']['name'])->toBe(0)
+        ->and($preview['mapping']['phone'])->toBe(1)
+        ->and($preview['mapping']['email'])->toBeNull()
+        ->and($preview['remembered'])->toBe([])
+        ->and($preview['mismatched'])->toBe([['field' => 'phone', 'column' => 0], ['field' => 'email', 'column' => 1]]);
+});
+
+test('the preview also maps the file as if nothing were remembered', function () {
+    $user = importColumnsUser();
+    $first = importColumnsPreview($this, $user, "Cliente,Contato,Vendedor\nLoja A,Ana,Bia\n");
+    expect($first['guessed'])->toBe($first['mapping'])
+        ->and($first['mapping']['name'])->toBe(0)
+        ->and($first['mapping']['owner'])->toBe(2);
+
+    // The name taken from Contato, Cliente and Vendedor left out, on purpose.
+    importColumnsCommit($this, $user, $first, [...$first['mapping'], 'name' => 1, 'owner' => null], [0, 2]);
+
+    $again = importColumnsPreview($this, $user, "Cliente,Contato,Vendedor\nLoja B,Caio,Bia\n");
+
+    expect($again['mapping']['name'])->toBe(1)
+        ->and($again['mapping']['owner'])->toBeNull()
+        ->and($again['ignored_columns'])->toBe([0, 2])
+        ->and($again['guessed']['name'])->toBe(0)
+        ->and($again['guessed']['owner'])->toBe(2);
+});

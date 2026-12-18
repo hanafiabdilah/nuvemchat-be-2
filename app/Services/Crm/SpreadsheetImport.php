@@ -2,6 +2,7 @@
 
 namespace App\Services\Crm;
 
+use App\Enums\Crm\CustomFieldType;
 use App\Models\Connection;
 use App\Models\CrmCustomField;
 use App\Models\CrmImportBatch;
@@ -161,7 +162,7 @@ abstract class SpreadsheetImport
     abstract protected function claims(array $draft): array;
 
     /**
-     * @return array{token: string, format: string, ignored: int, headers: list<string>, mapping: array<string, int|null>, remembered: list<string>, ignored_columns: list<int>, columns: list<array{type: string, options: list<string>, samples: list<string>}>, custom_fields: list<array{key: string, label: string, type: string}>, rows: list<list<string>>, total_rows: int, area_code: array{suggested: string|null, missing: array<int, int>}|null}
+     * @return array{token: string, format: string, ignored: int, headers: list<string>, mapping: array<string, int|null>, remembered: list<string>, ignored_columns: list<int>, columns: list<array{type: string, options: list<string>, samples: list<string>}>, custom_fields: list<array{key: string, label: string, type: string}>, mismatched: list<array{field: string, column: int}>, guessed: array<string, int|null>, rows: list<list<string>>, total_rows: int, area_code: array{suggested: string|null, missing: array<int, int>}|null}
      */
     public function preview(int $tenantId, UploadedFile $file): array
     {
@@ -196,7 +197,9 @@ abstract class SpreadsheetImport
         $definitions = $this->definitions($tenantId);
         $remembered = ImportMemory::recall($tenantId, $this->entity(), $headers);
         $columns = self::describeColumns($headers, $rows);
-        $mapping = $this->guessMapping($headers, $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label])->all(), $remembered, $columns);
+        $customFields = $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label, 'type' => $d->type->value])->values()->all();
+        $mapping = $this->guessMapping($headers, $customFields, $remembered, $columns);
+        $types = collect($customFields)->mapWithKeys(fn ($f) => ['custom.'.$f['key'] => $f['type']])->all();
         $token = (string) Str::uuid();
 
         Cache::put($this->cacheKey($tenantId, $token), [
@@ -216,12 +219,18 @@ abstract class SpreadsheetImport
             // Fields mapped as an earlier import did, rather than guessed.
             'remembered' => array_values(array_filter(
                 array_keys($mapping),
-                fn ($field) => $mapping[$field] !== null && ($remembered[$mapping[$field]] ?? null) === $field,
+                fn ($field) => $mapping[$field] !== null && in_array($field, $remembered[$mapping[$field]] ?? [], true),
             )),
+            // Choices an earlier import made that this file's values no longer
+            // fit ("Telefone" remembered as the phone, but holding names).
+            'mismatched' => $this->mismatched($remembered, $mapping, $columns, $types),
             // Columns an earlier import left out on purpose.
-            'ignored_columns' => array_keys(array_filter($remembered, fn ($field) => $field === ImportMemory::IGNORED)),
+            'ignored_columns' => array_keys(array_filter($remembered, fn ($fields) => $fields === [ImportMemory::IGNORED])),
+            // The same file mapped from its column names and values alone, for
+            // "Ignore what was remembered".
+            'guessed' => $remembered === [] ? $mapping : $this->guessMapping($headers, $customFields, [], $columns),
             'columns' => $columns,
-            'custom_fields' => $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label, 'type' => $d->type->value])->values()->all(),
+            'custom_fields' => $customFields,
             'rows' => array_slice($rows, 0, 10),
             'total_rows' => count($rows),
             'area_code' => self::areaCodeHint($rows, Tenant::find($tenantId)?->market?->phone_country),
@@ -685,7 +694,7 @@ abstract class SpreadsheetImport
      *
      * @param  list<string>  $headers
      * @param  list<list<string>>  $rows
-     * @return list<array{type: string, options: list<string>, samples: list<string>, phones: bool}>
+     * @return list<array{type: string, options: list<string>, samples: list<string>, phones: bool, emails: bool}>
      */
     private static function describeColumns(array $headers, array $rows): array
     {
@@ -695,11 +704,14 @@ abstract class SpreadsheetImport
             $values = array_values(array_filter(array_map(fn ($row) => trim((string) ($row[$index] ?? '')), $rows), fn ($value) => $value !== ''));
             $guess = ImportValue::guess($values);
             $phones = count(array_filter($values, fn ($value) => preg_match('/^[\d\s()+\-.]{8,}$/', $value) === 1));
+            $emails = count(array_filter($values, fn ($value) => str_contains($value, '@')));
 
             $columns[] = $guess + [
                 'samples' => array_values(array_slice(array_unique($values), 0, 3)),
                 // Mostly numbers of eight digits or more: not a name.
                 'phones' => $values !== [] && $phones / count($values) >= 0.8,
+                // Mostly addresses with an @: not a name, not a phone.
+                'emails' => $values !== [] && $emails / count($values) >= 0.8,
             ];
         }
 
@@ -708,9 +720,9 @@ abstract class SpreadsheetImport
 
     /**
      * @param  list<string>  $headers
-     * @param  list<array{key: string, label: string}>  $customFields
-     * @param  array<int, string>  $remembered  index => field or ImportMemory::IGNORED, from earlier imports
-     * @param  list<array{phones?: bool}>  $columns  what the columns hold, when known
+     * @param  list<array{key: string, label: string, type?: string}>  $customFields
+     * @param  array<int, list<string>>  $remembered  index => fields (or [ImportMemory::IGNORED]), from earlier imports
+     * @param  list<array{phones?: bool, emails?: bool, samples?: list<string>}>  $columns  what the columns hold, when known
      * @return array<string, int|null>
      */
     public function guessMapping(array $headers, array $customFields = [], array $remembered = [], array $columns = []): array
@@ -720,23 +732,35 @@ abstract class SpreadsheetImport
         $mapping = array_fill_keys($this->fields(), null);
         $taken = [];
 
+        $types = [];
+
         foreach ($customFields as $field) {
             $mapping['custom.'.$field['key']] = null;
+            $types['custom.'.$field['key']] = $field['type'] ?? null;
         }
 
         // What the workspace did with these columns before comes first —
         // including leaving one out, which is not then guessed again. A choice
-        // naming a field that no longer exists is passed over.
-        foreach ($remembered as $index => $field) {
+        // naming a field that no longer exists, or one this column's values no
+        // longer fit, is passed over; a column whose every remembered field was
+        // passed over is guessed like a new one.
+        foreach ($remembered as $index => $fields) {
             if (! isset($headers[$index])) {
                 continue;
             }
 
-            if ($field === ImportMemory::IGNORED) {
+            if ($fields === [ImportMemory::IGNORED]) {
                 $taken[$index] = true;
-            } elseif (array_key_exists($field, $mapping) && $mapping[$field] === null) {
-                $mapping[$field] = $index;
-                $taken[$index] = true;
+
+                continue;
+            }
+
+            foreach ($fields as $field) {
+                if (array_key_exists($field, $mapping) && $mapping[$field] === null
+                    && $this->fits($field, $columns[$index] ?? [], $types[$field] ?? null)) {
+                    $mapping[$field] = $index;
+                    $taken[$index] = true;
+                }
             }
         }
 
@@ -780,6 +804,65 @@ abstract class SpreadsheetImport
         }
 
         return $mapping;
+    }
+
+    /**
+     * Whether a column's values can be a field at all. Memory and header words
+     * are both about names; this is about what the column holds. A column with
+     * nothing in it fits anything — there is nothing to tell.
+     *
+     * @param  array{phones?: bool, emails?: bool, samples?: list<string>}  $column
+     */
+    public function fits(string $field, array $column, ?string $customType = null): bool
+    {
+        if (($column['samples'] ?? []) === []) {
+            return true;
+        }
+
+        $phones = $column['phones'] ?? false;
+        $emails = $column['emails'] ?? false;
+
+        if ($field === 'phone' || $customType === CustomFieldType::Phone->value) {
+            return $phones;
+        }
+
+        if ($field === 'email' || $customType === CustomFieldType::Email->value) {
+            return $emails;
+        }
+
+        // Names and labels: a column of phone numbers or addresses is not one.
+        // Custom text fields are not checked — "Telefone fixo" is a text field
+        // full of numbers, on purpose.
+        if (in_array($field, [...$this->nameFields(), 'owner', 'job_title', 'status', 'source', 'tags', 'group', 'industry'], true)) {
+            return ! $phones && ! $emails;
+        }
+
+        return true;
+    }
+
+    /**
+     * Remembered choices this file's values no longer fit.
+     *
+     * @param  array<int, list<string>>  $remembered
+     * @param  array<string, int|null>  $mapping
+     * @param  list<array<string, mixed>>  $columns
+     * @param  array<string, string>  $types
+     * @return list<array{field: string, column: int}>
+     */
+    private function mismatched(array $remembered, array $mapping, array $columns, array $types): array
+    {
+        $result = [];
+
+        foreach ($remembered as $index => $fields) {
+            foreach ($fields as $field) {
+                if ($field !== ImportMemory::IGNORED && array_key_exists($field, $mapping) && $mapping[$field] !== $index
+                    && ! $this->fits($field, $columns[$index] ?? [], $types[$field] ?? null)) {
+                    $result[] = ['field' => $field, 'column' => $index];
+                }
+            }
+        }
+
+        return $result;
     }
 
     /** A message that names the kind of record: "customer" or "lead". */
