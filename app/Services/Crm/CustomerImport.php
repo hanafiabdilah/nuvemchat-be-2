@@ -273,6 +273,7 @@ final class CustomerImport extends SpreadsheetImport
                 'source' => $draft['fields']['source'] ?? 'import',
                 'custom_fields' => $draft['custom'],
             ], $run['connection']);
+            $this->markImported($customer, $run);
 
             self::indexAdd($run, 'customers', $this->claims($draft)['customers'], ['model' => $customer, 'visible' => true, 'line' => null]);
 

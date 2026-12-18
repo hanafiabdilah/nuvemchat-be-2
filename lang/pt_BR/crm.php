@@ -139,6 +139,10 @@ return [
     ],
 
     'import' => [
+        'undo' => [
+            'busy' => 'Esta importação já está sendo desfeita. Aguarde um instante.',
+            'already' => 'Esta importação já foi desfeita.',
+        ],
         'empty' => 'O arquivo precisa de uma linha de cabeçalho e de pelo menos um cliente.',
         'too_many' => 'O arquivo tem mais de :max clientes. Divida-o em arquivos menores.',
         'expired' => 'Esta importação expirou. Envie o arquivo de novo.',

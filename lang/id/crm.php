@@ -139,6 +139,10 @@ return [
     ],
 
     'import' => [
+        'undo' => [
+            'busy' => 'Impor ini sedang dibatalkan. Tunggu sebentar.',
+            'already' => 'Impor ini sudah dibatalkan.',
+        ],
         'empty' => 'File butuh baris judul dan minimal satu pelanggan.',
         'too_many' => 'File berisi lebih dari :max pelanggan. Pecah menjadi beberapa file.',
         'expired' => 'Impor ini kedaluwarsa. Kirim filenya lagi.',

@@ -86,6 +86,7 @@ abstract class SpreadsheetImportController extends Controller
             'skipped' => $report['skipped'],
             'left_out' => count($data['skip_rows'] ?? []),
             'connection_id' => $options['connection']?->id,
+            'batch_id' => $report['batch_id'],
         ]);
 
         return response()->json($report);

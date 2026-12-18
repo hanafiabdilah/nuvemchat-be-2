@@ -90,6 +90,7 @@ use App\Http\Controllers\Api\Crm\CrmExportController;
 use App\Http\Controllers\Api\Crm\CrmReportController;
 use App\Http\Controllers\Api\Crm\CustomerController;
 use App\Http\Controllers\Api\Crm\CustomerImportController;
+use App\Http\Controllers\Api\Crm\ImportHistoryController;
 use App\Http\Controllers\Api\Crm\LeadImportController;
 use App\Http\Controllers\Api\Crm\CustomerSalesController;
 use App\Http\Controllers\Api\Crm\CustomFieldController;
@@ -765,6 +766,12 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
                 Route::post('/prospects/{id}/discard', [ProspectingController::class, 'discard'])->whereNumber('id');
             });
             // CRM data out, as CSV.
+            // Spreadsheets brought in, and taking a wrong one back.
+            Route::prefix('crm/imports')->middleware('permission:crm-data.import')->group(function () {
+                Route::get('/', [ImportHistoryController::class, 'index']);
+                Route::get('/{id}/undo', [ImportHistoryController::class, 'preview'])->whereNumber('id');
+                Route::post('/{id}/undo', [ImportHistoryController::class, 'undo'])->whereNumber('id')->middleware('throttle:10,1,crm-import-undo');
+            });
             Route::get('/crm/export/{entity}', [CrmExportController::class, 'download'])
                 ->middleware(['permission:crm-data.export', 'throttle:20,1']);
             Route::get('/crm/custom-fields', [CustomFieldController::class, 'index'])->middleware('permission:customers.view|leads.view');

@@ -139,6 +139,10 @@ return [
     ],
 
     'import' => [
+        'undo' => [
+            'busy' => 'This import is already being undone. Wait a moment.',
+            'already' => 'This import was already undone.',
+        ],
         'empty' => 'The file needs a header row and at least one customer.',
         'too_many' => 'The file has more than :max customers. Split it into smaller files.',
         'expired' => 'This import expired. Send the file again.',

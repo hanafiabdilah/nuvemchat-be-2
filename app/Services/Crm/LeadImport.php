@@ -401,6 +401,14 @@ final class LeadImport extends SpreadsheetImport
                     'source' => $draft['lead']['source'] ?? 'import',
                 ], $draft['custom'], creating: true));
 
+                // The customer only when this row made it: one who was
+                // already here is not the import's to take back.
+                $this->markImported($lead, $run);
+
+                if (! isset($plan['customer'])) {
+                    $this->markImported($customer, $run);
+                }
+
                 return [$lead, $customer];
             });
 

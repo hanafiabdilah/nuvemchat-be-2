@@ -4,9 +4,11 @@ namespace App\Services\Crm;
 
 use App\Models\Connection;
 use App\Models\CrmCustomField;
+use App\Models\CrmImportBatch;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Services\Catalog\SpreadsheetReader;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -137,6 +139,20 @@ abstract class SpreadsheetImport
     }
 
     /**
+     * Mark a record this import created with its batch, so undoing the import
+     * finds it. Quietly: it was saved a moment ago, and observers have nothing
+     * to learn from the column.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    protected function markImported(Model $record, array $run): void
+    {
+        if (isset($run['batch_id'])) {
+            $record->forceFill(['import_batch_id' => $run['batch_id']])->saveQuietly();
+        }
+    }
+
+    /**
      * The keys a row would claim in the index if it were created.
      *
      * @param  array<string, mixed>  $draft
@@ -183,7 +199,12 @@ abstract class SpreadsheetImport
         $mapping = $this->guessMapping($headers, $definitions->map(fn ($d) => ['key' => $d->key, 'label' => $d->label])->all(), $remembered, $columns);
         $token = (string) Str::uuid();
 
-        Cache::put($this->cacheKey($tenantId, $token), ['rows' => $rows, 'headers' => $headers], now()->addMinutes(self::CACHE_MINUTES));
+        Cache::put($this->cacheKey($tenantId, $token), [
+            'rows' => $rows,
+            'headers' => $headers,
+            // Shown in the import history, so a wrong import can be found again.
+            'file_name' => mb_substr($file->getClientOriginalName(), 0, 255) ?: null,
+        ], now()->addMinutes(self::CACHE_MINUTES));
 
         return [
             'token' => $token,
@@ -281,7 +302,7 @@ abstract class SpreadsheetImport
      *
      * @param  array<string, int|null>  $mapping  field (or "custom.{key}") => column index
      * @param  array<string, mixed>  $options  area_code, connection, ignored_columns, edits, skip_rows, group_id…
-     * @return array{created: int, updated: int, unchanged: int, skipped: int, rows: list<array{row: int, name: string|null, status: string, message: string|null}>}
+     * @return array{created: int, updated: int, unchanged: int, skipped: int, batch_id: int|null, rows: list<array{row: int, name: string|null, status: string, message: string|null}>}
      */
     public function commit(User $actor, string $token, array $mapping, string $onMatch, array $options = []): array
     {
@@ -301,6 +322,16 @@ abstract class SpreadsheetImport
 
         $this->load($actor, array_filter($drafts, fn ($draft) => ! isset($draft['error'])), $run);
 
+        // The batch exists before the first row is written, so every record
+        // this import creates can carry it — that is what an undo reads.
+        $batch = CrmImportBatch::create([
+            'tenant_id' => $actor->tenant_id,
+            'user_id' => $actor->id,
+            'kind' => $this->entity().'s',
+            'file_name' => $cached['file_name'] ?? null,
+        ]);
+        $run['batch_id'] = $batch->id;
+
         $report = ['created' => 0, 'updated' => 0, 'unchanged' => 0, 'skipped' => 0, 'rows' => []];
         $note = function (int $line, ?string $name, string $status, array $notes) use (&$report) {
             if ($notes !== [] && count($report['rows']) < 200) {
@@ -308,38 +339,57 @@ abstract class SpreadsheetImport
             }
         };
 
-        CrmNotifier::batch(function () use ($actor, $drafts, $onMatch, &$run, &$report, $note) {
-            foreach ($drafts as $index => $draft) {
-                $line = $index + 2;
-                $name = $draft['name'] ?? null;
+        try {
+            CrmNotifier::batch(function () use ($actor, $drafts, $onMatch, &$run, &$report, $note) {
+                foreach ($drafts as $index => $draft) {
+                    $line = $index + 2;
+                    $name = $draft['name'] ?? null;
 
-                if (isset($draft['error'])) {
-                    $report['skipped']++;
-                    $note($line, $name, 'skipped', [$draft['error']]);
-
-                    continue;
-                }
-
-                try {
-                    $plan = $this->decide($actor, $draft, $onMatch, $run);
-
-                    if (in_array($plan['status'], ['skip', 'duplicate'], true)) {
+                    if (isset($draft['error'])) {
                         $report['skipped']++;
-                        $note($line, $name, 'skipped', [...$draft['notes'], ...$plan['notes']]);
+                        $note($line, $name, 'skipped', [$draft['error']]);
 
                         continue;
                     }
 
-                    // What the review called "no change" is not written at all.
-                    $status = $plan['status'] === 'unchanged' ? 'unchanged' : $this->write($actor, $draft, $plan, $onMatch, $run);
-                    $report[$status]++;
-                    $note($line, $name, $status, [...$draft['notes'], ...$plan['notes']]);
-                } catch (ValidationException $e) {
-                    $report['skipped']++;
-                    $note($line, $name, 'skipped', [(string) collect($e->errors())->flatten()->first()]);
+                    try {
+                        $plan = $this->decide($actor, $draft, $onMatch, $run);
+
+                        if (in_array($plan['status'], ['skip', 'duplicate'], true)) {
+                            $report['skipped']++;
+                            $note($line, $name, 'skipped', [...$draft['notes'], ...$plan['notes']]);
+
+                            continue;
+                        }
+
+                        // What the review called "no change" is not written at all.
+                        $status = $plan['status'] === 'unchanged' ? 'unchanged' : $this->write($actor, $draft, $plan, $onMatch, $run);
+                        $report[$status]++;
+                        $note($line, $name, $status, [...$draft['notes'], ...$plan['notes']]);
+                    } catch (ValidationException $e) {
+                        $report['skipped']++;
+                        $note($line, $name, 'skipped', [(string) collect($e->errors())->flatten()->first()]);
+                    }
                 }
+            });
+        } finally {
+            // Counted even when a row failed halfway: what was created is real.
+            // A run that changed nothing is not history anybody needs.
+            // (A row that threw after its record was saved still carries the
+            // batch, so the batch stays for the undo to find it.)
+            if ($report['created'] + $report['updated'] === 0
+                && ! $batch->customers()->exists() && ! $batch->leads()->exists()) {
+                $batch->delete();
+            } else {
+                $batch->update([
+                    'created_count' => $report['created'],
+                    'updated_count' => $report['updated'],
+                    'skipped_count' => $report['skipped'],
+                ]);
             }
-        });
+        }
+
+        $report['batch_id'] = $batch->exists ? $batch->id : null;
 
         Cache::forget($this->cacheKey($actor->tenant_id, $token));
 
