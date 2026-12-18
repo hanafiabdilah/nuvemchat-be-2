@@ -2,7 +2,9 @@
 
 use App\Enums\Crm\ActivityType;
 use App\Models\AuditLog;
+use App\Models\Connection;
 use App\Models\Contact;
+use App\Models\Conversation;
 use App\Models\CrmActivity;
 use App\Models\CrmImportBatch;
 use App\Models\CrmTask;
@@ -86,33 +88,52 @@ test('the history lists the imports of that kind with what is still there', func
 
 test('undoing deletes what was created and keeps what the team already used', function () {
     $user = undoUser();
-    $report = undoImport($this, $user, UNDO_CSV);
+    $report = undoImport($this, $user, UNDO_CSV."Fabi,5511900000006\n");
     $named = fn (string $name) => Customer::query()->where('name', $name)->firstOrFail();
+    $connection = Connection::create([
+        'tenant_id' => $user->tenant_id, 'channel' => 'whatsapp_proxyhub', 'name' => 'Vendas', 'status' => 'active', 'credentials' => [],
+    ]);
+    $contactOf = fn (Customer $customer, string $phone) => Contact::create([
+        'tenant_id' => $user->tenant_id, 'customer_id' => $customer->id, 'external_id' => $phone,
+        'channel' => 'whatsapp_proxyhub', 'name' => $customer->name, 'name_source' => 'phonebook',
+    ]);
 
     // Beto wrote in on WhatsApp, Caio got a lead, Duda a task, Eva a note.
-    Contact::create(['tenant_id' => $user->tenant_id, 'customer_id' => $named('Beto')->id, 'external_id' => '5511900000002', 'channel' => 'whatsapp_official', 'name' => 'Beto']);
+    $beto = $contactOf($named('Beto'), '5511900000002');
+    Conversation::create(['contact_id' => $beto->id, 'connection_id' => $connection->id, 'external_id' => '5511900000002', 'status' => 'resolved']);
     Lead::create(['tenant_id' => $user->tenant_id, 'customer_id' => $named('Caio')->id, 'title' => 'Caio', 'status' => 'new']);
     CrmTask::create(['tenant_id' => $user->tenant_id, 'title' => 'Ligar', 'customer_id' => $named('Duda')->id]);
     CrmTimeline::record($named('Eva'), ActivityType::Note->value, $user, ['body' => 'Quer orçamento']);
+    // Fabi is only a number saved on the connected phone: nobody talked to her.
+    $fabi = $contactOf($named('Fabi'), '5511900000006');
 
     $this->actingAs($user)->getJson("/api/crm/imports/{$report['batch_id']}/undo")
         ->assertOk()
-        ->assertJsonPath('delete.customers', 1)
+        ->assertJsonPath('delete.customers', 2)
+        ->assertJsonPath('relinked', 1)
         ->assertJsonPath('skipped.talked', 1)
         ->assertJsonPath('skipped.sales', 1)
         ->assertJsonPath('skipped.tasks', 1)
         ->assertJsonPath('skipped.notes', 1);
 
     // The preview wrote nothing.
-    expect(Customer::query()->count())->toBe(5);
+    expect(Customer::query()->count())->toBe(6);
 
     $this->actingAs($user)->postJson("/api/crm/imports/{$report['batch_id']}/undo")
         ->assertOk()
-        ->assertJsonPath('result.deleted.customers', 1)
+        ->assertJsonPath('result.deleted.customers', 2)
+        ->assertJsonPath('result.relinked', 1)
         ->assertJsonPath('data.remaining', 4)
         ->assertJsonPath('data.undone_by.name', $user->name);
 
-    expect(Customer::query()->orderBy('name')->pluck('name')->all())->toBe(['Beto', 'Caio', 'Duda', 'Eva'])
+    // Fabi stays as the address book has her, without what the file said.
+    $fabiNow = $fabi->refresh()->customer;
+
+    expect(Customer::query()->where('import_batch_id', $report['batch_id'])->orderBy('name')->pluck('name')->all())->toBe(['Beto', 'Caio', 'Duda', 'Eva'])
+        ->and(Customer::query()->where('name', 'Ana')->exists())->toBeFalse()
+        ->and($fabiNow)->not->toBeNull()
+        ->and($fabiNow->import_batch_id)->toBeNull()
+        ->and($fabiNow->source)->toBe('whatsapp_proxyhub')
         ->and(CrmImportBatch::query()->find($report['batch_id'])->undone_at)->not->toBeNull()
         ->and(AuditLog::query()->where('action', 'crm.import.undone')->exists())->toBeTrue();
 
