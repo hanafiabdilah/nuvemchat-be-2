@@ -71,6 +71,8 @@ class CrmPresenter
             'disqualified_reason' => $lead->disqualified_reason,
             'converted_deal_id' => $lead->converted_deal_id,
             'converted_at' => $lead->converted_at?->toIso8601String(),
+            // When it was last marked Contacted ("Last contact").
+            'contacted_at' => $lead->contacted_at?->toIso8601String(),
             'created_at' => $lead->created_at?->toIso8601String(),
             'updated_at' => $lead->updated_at?->toIso8601String(),
         ];

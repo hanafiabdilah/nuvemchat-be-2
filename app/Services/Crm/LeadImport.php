@@ -399,7 +399,7 @@ final class LeadImport extends SpreadsheetImport
                 $lead = $this->leads->createFor($actor, $customer, $this->leadData($actor->tenant_id, [
                     ...$draft['lead'],
                     'source' => $draft['lead']['source'] ?? 'import',
-                ], $draft['custom'], creating: true));
+                ], $draft['custom'], creating: true), stampsContact: false);
 
                 // The customer only when this row made it: one who was
                 // already here is not the import's to take back.
@@ -424,7 +424,7 @@ final class LeadImport extends SpreadsheetImport
             return 'unchanged';
         }
 
-        $this->leads->update(Lead::query()->findOrFail($plan['match']['id']), $actor, $data);
+        $this->leads->update(Lead::query()->findOrFail($plan['match']['id']), $actor, $data, stampsContact: false);
 
         return 'updated';
     }

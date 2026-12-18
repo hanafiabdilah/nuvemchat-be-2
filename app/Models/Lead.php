@@ -23,7 +23,7 @@ class Lead extends Model
         'tenant_id', 'customer_id', 'group_id', 'title', 'description', 'status', 'score', 'source', 'value_cents',
         'owner_user_id', 'conversation_id', 'disqualified_reason', 'converted_deal_id', 'converted_at',
         'score_details', 'score_updated_at',
-        'tax_id', 'website', 'email', 'phone', 'address', 'industry', 'custom_fields',
+        'tax_id', 'website', 'email', 'phone', 'address', 'industry', 'custom_fields', 'contacted_at',
     ];
 
     protected $casts = [
@@ -31,6 +31,7 @@ class Lead extends Model
         'score' => 'integer',
         'value_cents' => 'integer',
         'converted_at' => 'datetime',
+        'contacted_at' => 'datetime',
         'score_details' => 'array',
         'score_updated_at' => 'datetime',
         'custom_fields' => 'array',

@@ -84,10 +84,12 @@ class LeadService
      * may have just made the customer and handed them to someone else.
      *
      * @param  array<string, mixed>  $data  validated
+     * @param  bool  $stampsContact  false for an import: a file saying "contacted"
+     *                               does not say when, and today would be a guess
      */
-    public function createFor(User $actor, \App\Models\Customer $customer, array $data): Lead
+    public function createFor(User $actor, \App\Models\Customer $customer, array $data, bool $stampsContact = true): Lead
     {
-        return $this->persist($actor->tenant_id, $customer, null, $data, $actor);
+        return $this->persist($actor->tenant_id, $customer, null, $data, $actor, $stampsContact);
     }
 
     /**
@@ -104,11 +106,13 @@ class LeadService
     }
 
     /** @param  array<string, mixed>  $data  validated */
-    private function persist(int $tenantId, \App\Models\Customer $customer, ?\App\Models\Conversation $conversation, array $data, ?User $actor): Lead
+    private function persist(int $tenantId, \App\Models\Customer $customer, ?\App\Models\Conversation $conversation, array $data, ?User $actor, bool $stampsContact = true): Lead
     {
         $automatic = LeadScoring::enabled($tenantId);
 
-        $lead = DB::transaction(function () use ($tenantId, $actor, $data, $customer, $conversation, $automatic) {
+        $lead = DB::transaction(function () use ($tenantId, $actor, $data, $customer, $conversation, $automatic, $stampsContact) {
+            $status = $data['status'] ?? LeadStatus::New->value;
+
             $lead = Lead::create([
                 'tenant_id' => $tenantId,
                 'customer_id' => $customer->id,
@@ -117,7 +121,8 @@ class LeadService
                 'custom_fields' => CustomFields::apply($tenantId, 'lead', [], $data['custom_fields'] ?? []) ?: null,
                 'title' => $data['title'],
                 'description' => $data['description'] ?? null,
-                'status' => $data['status'] ?? LeadStatus::New->value,
+                'status' => $status,
+                'contacted_at' => $stampsContact && $status === LeadStatus::Contacted->value ? now() : null,
                 // With scoring on, the number is computed; one typed in is ignored.
                 'score' => $automatic ? 0 : (int) ($data['score'] ?? 0),
                 // Where they came from: the channel of the conversation it was
@@ -156,8 +161,9 @@ class LeadService
     /**
      * @param  array<string, mixed>  $data  validated
      * @param  ?User  $actor  null when an automation made the change
+     * @param  bool  $stampsContact  false for an import (see createFor)
      */
-    public function update(Lead $lead, ?User $actor, array $data): Lead
+    public function update(Lead $lead, ?User $actor, array $data, bool $stampsContact = true): Lead
     {
         if ($lead->status === LeadStatus::Converted && isset($data['status'])) {
             throw ValidationException::withMessages(['status' => __('crm.leads.converted_locked')]);
@@ -191,6 +197,12 @@ class LeadService
 
         if ($lead->status !== LeadStatus::Disqualified) {
             $lead->disqualified_reason = null;
+        }
+
+        // "Last contact": the moment it was last marked Contacted. Kept when
+        // the lead moves on, renewed when it is marked again.
+        if ($stampsContact && $lead->status === LeadStatus::Contacted && $previousStatus !== LeadStatus::Contacted) {
+            $lead->contacted_at = now();
         }
 
         $lead->save();

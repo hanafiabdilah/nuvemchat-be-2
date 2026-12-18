@@ -156,7 +156,7 @@ class CrmExportController extends Controller
         CsvRow::write($out, [
             'id', 'title', 'group', 'tax_id', 'website', 'email', 'phone', 'industry', 'address',
             'customer', 'customer_phone', 'customer_email', 'status', 'score', 'source', 'value', 'currency',
-            'person_in_charge', 'disqualified_reason', 'created_at', 'converted_at',
+            'person_in_charge', 'disqualified_reason', 'created_at', 'converted_at', 'contacted_at',
         ]);
 
         $currency = $user->tenant?->currency();
@@ -177,6 +177,7 @@ class CrmExportController extends Controller
                         $lead->status?->value, $lead->score, $lead->source, self::major($lead->value_cents, $currency), $lead->value_cents === null ? null : $currency,
                         $lead->owner?->name, $lead->disqualified_reason,
                         self::time($lead->created_at, $timezone), self::time($lead->converted_at, $timezone),
+                        self::time($lead->contacted_at, $timezone),
                     ]);
                 }
             });
