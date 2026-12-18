@@ -10,6 +10,7 @@ use App\Models\Contact;
 use App\Models\Conversation;
 use App\Models\User;
 use App\Observers\ConversationObserver;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -107,7 +108,7 @@ class LastAgentRouter
             return $previous;
         }
 
-        $deadline = ConversationReopen::deadline($previous, $connection);
+        $deadline = self::deadline($previous, $connection);
 
         if ($deadline === null || $deadline->isPast()) {
             return null;
@@ -137,7 +138,7 @@ class LastAgentRouter
 
         $locked->status = Status::Active;
         $locked->needs_human = false;
-        // Same trade ConversationReopen makes: an open thread does not keep a
+        // Same trade the Reopen button makes: an open thread does not keep a
         // resolution time, and markResolved() stamps a fresh one next close.
         $locked->resolved_at = null;
         $locked->resolved_by_user_id = null;
@@ -159,7 +160,7 @@ class LastAgentRouter
             'connection_id' => $connection->id,
             'tenant_id' => $connection->tenant_id,
             'agent_id' => $agent->id,
-            'minutes_since_close' => (int) ConversationReopen::closedAt($previous)?->diffInMinutes(now()),
+            'minutes_since_close' => (int) self::closedAt($previous)?->diffInMinutes(now()),
             'tolerance_minutes' => $connection->returnToLastAgentMinutes(),
         ]);
 
@@ -199,12 +200,10 @@ class LastAgentRouter
             return false;
         }
 
-        // The same window the Reopen button obeys, measured from the same
-        // instant — see ConversationReopen. One rule decides how long a closed
-        // conversation is still "the same visit"; the customer's message and
-        // the agent's button are two doors into it.
+        // How long a closed conversation is still "the same visit" for a
+        // message nobody has looked at yet — see deadline().
         $minutes = $connection->returnToLastAgentMinutes();
-        $deadline = ConversationReopen::deadline($previous, $connection);
+        $deadline = self::deadline($previous, $connection);
 
         if ($deadline === null || $deadline->isPast()) {
             return false;
@@ -241,7 +240,7 @@ class LastAgentRouter
             'tenant_id' => $connection->tenant_id,
             'agent_id' => $agent->id,
             // Ids, not names: names change and only the id joins back.
-            'minutes_since_close' => (int) ConversationReopen::closedAt($previous)?->diffInMinutes(now()),
+            'minutes_since_close' => (int) self::closedAt($previous)?->diffInMinutes(now()),
             'tolerance_minutes' => $minutes,
         ]);
 
@@ -294,5 +293,44 @@ class LastAgentRouter
         }
 
         return $agent->isOnline();
+    }
+
+    /**
+     * The moment a closed conversation stops counting as "the same visit" for
+     * this routing, or null when the connection does not route at all.
+     *
+     * Short on purpose (default 15 minutes): nobody is looking when this
+     * decides, so it may only send the customer back while it is obvious they
+     * never left. The Reopen button used to share this window and no longer
+     * does — a person reading the thread decides that for themselves (see
+     * ConversationReopen).
+     */
+    public static function deadline(Conversation $conversation, ?Connection $connection = null): ?Carbon
+    {
+        $connection ??= $conversation->connection;
+
+        if (! $connection instanceof Connection || ! $connection->return_to_last_agent) {
+            return null;
+        }
+
+        return self::closedAt($conversation)?->copy()->addMinutes($connection->returnToLastAgentMinutes());
+    }
+
+    /**
+     * When the conversation ended.
+     *
+     * `resolved_at` is the honest answer but only exists for threads closed
+     * after it was added, so the last message is the fallback: for a thread
+     * that is over, "when did anyone last say anything" is the same instant
+     * within seconds. `updated_at` is the last resort and the least trustworthy
+     * — tagging or muting a closed thread moves it — but it can only ever make
+     * the window look *more* recent, and the worst case is one customer being
+     * returned to their agent a few minutes longer than they should have been.
+     */
+    public static function closedAt(Conversation $conversation): ?Carbon
+    {
+        return $conversation->resolved_at
+            ?? $conversation->last_message_at
+            ?? $conversation->updated_at;
     }
 }

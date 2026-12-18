@@ -79,6 +79,7 @@ function exclusiveAgent(Connection $connection, string $name): User
     $agent->connections()->sync([$connection->id]);
     $agent->givePermissionTo(Permission::findOrCreate('conversations.take-over', 'web'));
     $agent->givePermissionTo(Permission::findOrCreate('conversations.transfer', 'web'));
+    $agent->givePermissionTo(Permission::findOrCreate('conversations.reopen', 'web'));
 
     return $agent->fresh();
 }

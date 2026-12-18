@@ -655,11 +655,12 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
         // assignee, which is the whole point of the action.
         Route::post('/conversations/{id}/take-over', [ConversationController::class, 'takeOver'])
             ->middleware('permission:conversations.take-over');
-        // Open a closed thread again. Same gate as take-over (connection
-        // access, not assignee) and the same window as the automatic
-        // return-to-last-agent routing — the connection decides how long a
-        // closed conversation is still the same visit.
-        Route::post('/conversations/{id}/reopen', [ConversationController::class, 'reopen']);
+        // Open a closed thread again. Its own permission (a workspace that
+        // wants "closed means closed" takes it away); beyond that, connection
+        // access like take-over. The latest thread only, and inside the
+        // channel's reply window where there is one — see ConversationReopen.
+        Route::post('/conversations/{id}/reopen', [ConversationController::class, 'reopen'])
+            ->middleware('permission:conversations.reopen');
         // Steering one conversation's automation by hand: start a flow of the
         // agent's choosing, pause the one that is running, resume it. Its own
         // permission, because starting a flow can charge a customer or hand the

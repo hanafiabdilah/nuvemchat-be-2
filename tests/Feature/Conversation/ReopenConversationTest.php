@@ -5,6 +5,7 @@ use App\Enums\Connection\Status as ConnectionStatus;
 use App\Enums\Conversation\Status as ConversationStatus;
 use App\Enums\Conversation\Type as ConversationType;
 use App\Enums\Message\MessageType;
+use App\Enums\Message\SenderType;
 use App\Events\ConversationTakenOver;
 use App\Http\Controllers\Api\ConversationController;
 use App\Models\Connection;
@@ -18,6 +19,7 @@ use App\Services\Webhook\Handlers\Chat\TelegramHandler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Spatie\Permission\Models\Permission;
 
 uses(RefreshDatabase::class);
 
@@ -45,11 +47,15 @@ function reopenConnection(User $owner, array $overrides = []): Connection
     ], $overrides));
 }
 
-/** A plain agent of the same tenant, holding the connection. */
-function reopenAgent(Connection $connection): User
+/** A plain agent of the same tenant, holding the connection and allowed to reopen. */
+function reopenAgent(Connection $connection, bool $mayReopen = true): User
 {
     $agent = User::factory()->create(['tenant_id' => $connection->tenant_id]);
     $agent->connections()->syncWithoutDetaching([$connection->id]);
+
+    if ($mayReopen) {
+        $agent->givePermissionTo(Permission::findOrCreate('conversations.reopen', 'web'));
+    }
 
     return $agent->fresh();
 }
@@ -84,6 +90,19 @@ function reopenResolvedConversation(
     ], $overrides));
 }
 
+/** A message from the customer, the only thing that opens a reply window. */
+function reopenInbound(Conversation $conversation, int $hoursAgo): void
+{
+    Message::create([
+        'conversation_id' => $conversation->id,
+        'external_id' => 'in-'.$conversation->id.'-'.$hoursAgo,
+        'body' => 'oi',
+        'sender_type' => SenderType::Incoming,
+        'message_type' => MessageType::Text,
+        'sent_at' => now()->subHours($hoursAgo)->timestamp,
+    ]);
+}
+
 /** The info notes a thread carries, oldest first, by code. */
 function reopenNoteCodes(Conversation $conversation): array
 {
@@ -100,7 +119,7 @@ beforeEach(function () {
     Http::fake();
 });
 
-test('the agent who closed a conversation can open it again inside the tolerance', function () {
+test('the agent who closed a conversation can open it again', function () {
     $owner = reopenOwner();
     $connection = reopenConnection($owner);
     $agent = reopenAgent($connection);
@@ -191,23 +210,22 @@ test('reopening a thread nobody was holding writes only the reopen note', functi
     Event::assertNotDispatched(ConversationTakenOver::class);
 });
 
-test('past the tolerance the conversation stays closed', function () {
+test('a conversation closed days ago can still be reopened on a channel without a reply window', function () {
     $owner = reopenOwner();
-    $connection = reopenConnection($owner, ['return_to_last_agent_minutes' => 10]);
+    // The connection's routing tolerance is for the automatic return only;
+    // the button no longer reads it.
+    $connection = reopenConnection($owner, ['channel' => Channel::WhatsappApiway, 'return_to_last_agent_minutes' => 10]);
     $agent = reopenAgent($connection);
     $contact = reopenContact($connection);
-    $conversation = reopenResolvedConversation($connection, $contact, $agent, closedMinutesAgo: 11);
+    $conversation = reopenResolvedConversation($connection, $contact, $agent, closedMinutesAgo: 60 * 24 * 5);
 
     $this->actingAs($agent, 'sanctum')
         ->postJson("/api/conversations/{$conversation->id}/reopen")
-        ->assertStatus(422)
-        ->assertJsonPath('code', ConversationReopen::BLOCKED_EXPIRED);
-
-    expect($conversation->refresh()->status)->toBe(ConversationStatus::Resolved)
-        ->and(Message::where('conversation_id', $conversation->id)->count())->toBe(0);
+        ->assertOk()
+        ->assertJsonPath('data.status', 'active');
 });
 
-test('a connection that does not return to the last agent does not reopen either', function () {
+test('reopening does not depend on the return-to-last-agent switch', function () {
     $owner = reopenOwner();
     $connection = reopenConnection($owner, ['return_to_last_agent' => false]);
     $agent = reopenAgent($connection);
@@ -216,10 +234,75 @@ test('a connection that does not return to the last agent does not reopen either
 
     $this->actingAs($agent, 'sanctum')
         ->postJson("/api/conversations/{$conversation->id}/reopen")
-        ->assertStatus(422)
-        ->assertJsonPath('code', ConversationReopen::BLOCKED_DISABLED);
+        ->assertOk();
+});
+
+test('without the reopen permission the conversation stays closed', function () {
+    $owner = reopenOwner();
+    $connection = reopenConnection($owner);
+    $agent = reopenAgent($connection, mayReopen: false);
+    $contact = reopenContact($connection);
+    $conversation = reopenResolvedConversation($connection, $contact, $agent);
+
+    $this->actingAs($agent, 'sanctum')
+        ->postJson("/api/conversations/{$conversation->id}/reopen")
+        ->assertForbidden();
 
     expect($conversation->refresh()->status)->toBe(ConversationStatus::Resolved);
+});
+
+test('only the latest conversation with the contact can be reopened', function () {
+    $owner = reopenOwner();
+    $connection = reopenConnection($owner);
+    $agent = reopenAgent($connection);
+    $contact = reopenContact($connection);
+    $older = reopenResolvedConversation($connection, $contact, $agent, closedMinutesAgo: 60 * 24 * 3);
+    $newer = reopenResolvedConversation($connection, $contact, $agent, closedMinutesAgo: 60);
+
+    $this->actingAs($agent, 'sanctum')
+        ->postJson("/api/conversations/{$older->id}/reopen")
+        ->assertStatus(409)
+        ->assertJsonPath('code', ConversationReopen::BLOCKED_NOT_LATEST)
+        // Where the agent should go instead.
+        ->assertJsonPath('conversation_id', $newer->id);
+
+    expect($older->refresh()->status)->toBe(ConversationStatus::Resolved);
+
+    $this->actingAs($agent, 'sanctum')
+        ->postJson("/api/conversations/{$newer->id}/reopen")
+        ->assertOk();
+});
+
+test('on WhatsApp Official a conversation reopens while the reply window is open', function () {
+    $owner = reopenOwner();
+    $connection = reopenConnection($owner, ['channel' => Channel::WhatsappOfficial]);
+    $agent = reopenAgent($connection);
+    $contact = reopenContact($connection);
+    $conversation = reopenResolvedConversation($connection, $contact, $agent, closedMinutesAgo: 60 * 20);
+    reopenInbound($conversation, hoursAgo: 21);
+
+    $this->actingAs($agent, 'sanctum')
+        ->postJson("/api/conversations/{$conversation->id}/reopen")
+        ->assertOk();
+});
+
+test('on WhatsApp Official a conversation whose reply window closed stays closed', function () {
+    $owner = reopenOwner();
+    $connection = reopenConnection($owner, ['channel' => Channel::WhatsappOfficial]);
+    $agent = reopenAgent($connection);
+    $contact = reopenContact($connection);
+    $conversation = reopenResolvedConversation($connection, $contact, $agent, closedMinutesAgo: 60 * 20);
+    // Past the channel's 24 hours: the agent could write nothing but a
+    // template, and the scheduler would resolve the thread again.
+    reopenInbound($conversation, hoursAgo: 25);
+
+    $this->actingAs($agent, 'sanctum')
+        ->postJson("/api/conversations/{$conversation->id}/reopen")
+        ->assertStatus(422)
+        ->assertJsonPath('code', ConversationReopen::BLOCKED_WINDOW_CLOSED);
+
+    expect($conversation->refresh()->status)->toBe(ConversationStatus::Resolved)
+        ->and(reopenNoteCodes($conversation))->toBe([]);
 });
 
 test('a conversation that is not resolved cannot be reopened', function () {
@@ -330,31 +413,12 @@ test('an agent without access to the connection cannot reopen its threads', func
     $conversation = reopenResolvedConversation($connection, $contact, $agent);
 
     $stranger = User::factory()->create(['tenant_id' => $connection->tenant_id]);
+    // Allowed to reopen — what stops them is not reaching the connection.
+    $stranger->givePermissionTo(Permission::findOrCreate('conversations.reopen', 'web'));
 
     $this->actingAs($stranger->fresh(), 'sanctum')
         ->postJson("/api/conversations/{$conversation->id}/reopen")
         ->assertNotFound();
-});
-
-test('a thread closed before resolved_at existed still has a window', function () {
-    $owner = reopenOwner();
-    $connection = reopenConnection($owner);
-    $agent = reopenAgent($connection);
-    $contact = reopenContact($connection);
-
-    // The column was never backfilled, so old rows carry nothing but the last
-    // message — the same fallback the automatic routing uses.
-    $conversation = reopenResolvedConversation($connection, $contact, $agent, overrides: [
-        'resolved_at' => null,
-        'resolved_by_user_id' => null,
-        'last_message_at' => now()->subMinutes(3),
-    ]);
-
-    expect(ConversationReopen::check($conversation)->allowed)->toBeTrue();
-
-    $this->actingAs($agent, 'sanctum')
-        ->postJson("/api/conversations/{$conversation->id}/reopen")
-        ->assertOk();
 });
 
 test('the closing time reaches the dashboard so it can draw the window', function () {

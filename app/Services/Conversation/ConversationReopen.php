@@ -11,7 +11,7 @@ use App\Models\Connection;
 use App\Models\Conversation;
 use App\Models\User;
 use App\Observers\ConversationObserver;
-use Illuminate\Support\Carbon;
+use App\Services\Messaging\MessagingWindow;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -23,27 +23,30 @@ use Illuminate\Support\Facades\Log;
  * minute after being closed is sent back to the agent who was helping them
  * (see LastAgentRouter). What was missing is the case where the *agent* is the
  * one who notices — they closed the thread too early, or the customer said one
- * more thing on the phone — and had no way back in. Their only options were to
- * wait for the customer to write or to start a conversation from scratch, which
- * loses the thread the answer belongs to.
+ * more thing on the phone — and had no way back in.
  *
- * So this is the same feature seen from the other side, and it deliberately
- * borrows the same gate: **the connection's "return to the last agent" switch
- * and its tolerance**. One rule decides how long a closed conversation is still
- * "the same visit", and both the customer's message and the agent's button obey
- * it. A workspace that turned the routing off is saying closed means closed,
- * and a button that ignored that would be a second, contradictory answer to a
- * question the connection has already answered.
+ * It used to borrow the routing's switch and tolerance, and that turned out to
+ * be the wrong coupling (Dec 2026): the tolerance exists because the routing
+ * decides *without a person* whether a new message is the same visit, so it
+ * has to be short. Reopening is a person deciding exactly that while reading
+ * the thread, and a clock on top of their judgement protects nobody — it only
+ * refused the agent who noticed a day later. So the button now answers to
+ * its own rules:
  *
- * What it is not: a way to reopen last month's thread. Past the tolerance the
- * button is refused and the honest move is a fresh conversation, which is what
- * the channel would have produced anyway.
+ *   - the `conversations.reopen` permission (on the route) — how a workspace
+ *     that wants "closed means closed" takes it away;
+ *   - only the contact's **latest** conversation on the connection, so an old
+ *     thread is never reopened over a newer one and the history stays in order;
+ *   - on channels with a reply window (WhatsApp Official, TikTok), only while
+ *     the window is still open. Past it the agent could not write anything but
+ *     a template, and the scheduler that closes expired windows would resolve
+ *     the thread again within the minute.
  *
- * ⚠️ The SPA mirrors the window rule in `lib/reopenWindow.ts` so it can draw
- * the button enabled or disabled without asking the server. The two have to
- * stay in step — but this file is the one that decides: the endpoint re-checks
- * everything under a lock, because the window can run out (and a colleague can
- * open a thread with the same contact) between the render and the click.
+ * ⚠️ The SPA mirrors the window part in `lib/reopenWindow.ts` so it can draw
+ * the button without asking the server. Whether a newer or another open thread
+ * exists is the server's alone — the endpoint re-checks everything under a
+ * lock, because a colleague can open a thread with the same contact between the
+ * render and the click.
  */
 class ConversationReopen
 {
@@ -54,17 +57,17 @@ class ConversationReopen
      */
     public const INFO_REOPENED = 'conversation_reopened';
 
-    /** The connection never switched the feature on. Closed means closed here. */
-    public const BLOCKED_DISABLED = 'return_to_last_agent_disabled';
-
     /** Groups have no assignee and e-mail is a shared inbox — nothing to return to. */
     public const BLOCKED_CHANNEL = 'channel_not_supported';
 
     /** Already open — a colleague got there first, or this is a stale screen. */
     public const BLOCKED_NOT_RESOLVED = 'conversation_not_resolved';
 
-    /** Closed longer ago than the connection's tolerance. */
-    public const BLOCKED_EXPIRED = 'reopen_window_expired';
+    /**
+     * The channel's reply window closed (WhatsApp Official, TikTok). Same code
+     * the send endpoints answer with, because it is the same fact.
+     */
+    public const BLOCKED_WINDOW_CLOSED = 'messaging_window_closed';
 
     /**
      * This contact already has a live thread on this connection — usually
@@ -74,25 +77,28 @@ class ConversationReopen
     public const BLOCKED_ALREADY_OPEN = 'conversation_already_open';
 
     /**
+     * A newer conversation with this contact exists on this connection. Only
+     * the latest one may come back: reopening an older thread over a newer one
+     * scatters one customer's history across rows out of order.
+     */
+    public const BLOCKED_NOT_LATEST = 'conversation_not_latest';
+
+    /**
      * Whether this thread may be reopened right now, and until when.
      *
-     * @param  bool  $includeOpenThread  Skip the "is another thread already open"
-     *                                   query on paths that only need the window —
-     *                                   it is one query per conversation and the
-     *                                   endpoint re-runs it under the lock anyway.
+     * @param  bool  $includeOtherThreads  Skip the two queries about the contact's
+     *                                     other threads (open / newer) on paths that
+     *                                     only need the rest — the endpoint re-runs
+     *                                     them under the lock anyway.
      */
-    public static function check(Conversation $conversation, bool $includeOpenThread = true): ReopenCheck
+    public static function check(Conversation $conversation, bool $includeOtherThreads = true): ReopenCheck
     {
         $connection = $conversation->connection;
-
-        if (! $connection instanceof Connection || ! $connection->return_to_last_agent) {
-            return ReopenCheck::refuse(self::BLOCKED_DISABLED);
-        }
 
         // Same exclusions as the automatic routing: a group is not "a contact
         // who came back" and nobody owns it, and e-mail is a shared inbox that
         // never had an assignee to hand the thread back to.
-        if ($conversation->isGroup() || $connection->channel === Channel::Email) {
+        if (! $connection instanceof Connection || $conversation->isGroup() || $connection->channel === Channel::Email) {
             return ReopenCheck::refuse(self::BLOCKED_CHANNEL);
         }
 
@@ -100,14 +106,23 @@ class ConversationReopen
             return ReopenCheck::refuse(self::BLOCKED_NOT_RESOLVED);
         }
 
-        $deadline = self::deadline($conversation, $connection);
+        // Null on channels without a window: nothing runs out there.
+        $deadline = MessagingWindow::closesAt($conversation);
 
-        if ($deadline === null || $deadline->isPast()) {
-            return ReopenCheck::refuse(self::BLOCKED_EXPIRED, $deadline);
+        if (MessagingWindow::appliesTo($conversation) && ! MessagingWindow::isOpen($conversation)) {
+            return ReopenCheck::refuse(self::BLOCKED_WINDOW_CLOSED, $deadline);
         }
 
-        if ($includeOpenThread && ($open = self::openThreadFor($conversation))) {
-            return ReopenCheck::refuse(self::BLOCKED_ALREADY_OPEN, $deadline, $open);
+        if ($includeOtherThreads) {
+            // Open first: when the contact is live in another thread, that is
+            // where the agent should go, and it is the more useful answer.
+            if ($open = self::openThreadFor($conversation)) {
+                return ReopenCheck::refuse(self::BLOCKED_ALREADY_OPEN, $deadline, $open);
+            }
+
+            if ($newer = self::newerThreadFor($conversation)) {
+                return ReopenCheck::refuse(self::BLOCKED_NOT_LATEST, $deadline, $newer);
+            }
         }
 
         return ReopenCheck::allow($deadline);
@@ -246,39 +261,6 @@ class ConversationReopen
         return User::find($previousId);
     }
 
-    /** The moment the reopen window closes, or null when there is nothing to measure from. */
-    public static function deadline(Conversation $conversation, ?Connection $connection = null): ?Carbon
-    {
-        $connection ??= $conversation->connection;
-
-        if (! $connection instanceof Connection || ! $connection->return_to_last_agent) {
-            return null;
-        }
-
-        return self::closedAt($conversation)?->copy()->addMinutes($connection->returnToLastAgentMinutes());
-    }
-
-    /**
-     * When the conversation ended.
-     *
-     * `resolved_at` is the honest answer but only exists for threads closed
-     * after it was added, so the last message is the fallback: for a thread
-     * that is over, "when did anyone last say anything" is the same instant
-     * within seconds. `updated_at` is the last resort and the least trustworthy
-     * — tagging or muting a closed thread moves it — but it can only ever make
-     * the window look *more* recent, and the worst case is one conversation
-     * being reopenable for a few minutes longer than it should have been.
-     *
-     * Shared with LastAgentRouter so the agent's button and the customer's
-     * message measure the same window from the same instant.
-     */
-    public static function closedAt(Conversation $conversation): ?Carbon
-    {
-        return $conversation->resolved_at
-            ?? $conversation->last_message_at
-            ?? $conversation->updated_at;
-    }
-
     /**
      * Another live thread with this contact on this connection, if there is one.
      *
@@ -294,6 +276,20 @@ class ConversationReopen
             ->where('contact_id', $conversation->contact_id)
             ->where('id', '!=', $conversation->id)
             ->whereIn('status', OutboundConversationResolver::OPEN_STATUSES)
+            ->latest('id')
+            ->first();
+    }
+
+    /**
+     * The contact's most recent conversation on this connection, when it is
+     * not this one.
+     */
+    public static function newerThreadFor(Conversation $conversation): ?Conversation
+    {
+        return Conversation::query()
+            ->where('connection_id', $conversation->connection_id)
+            ->where('contact_id', $conversation->contact_id)
+            ->where('id', '>', $conversation->id)
             ->latest('id')
             ->first();
     }

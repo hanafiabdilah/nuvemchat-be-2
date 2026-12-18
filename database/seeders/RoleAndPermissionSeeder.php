@@ -64,6 +64,8 @@ class RoleAndPermissionSeeder extends Seeder
             // be yours, take-over still needs the connection.
             'conversations.transfer',
             'conversations.take-over',
+            // Open a resolved conversation again (the contact's latest one).
+            'conversations.reopen',
             // Start, pause and resume a flow in one conversation by hand.
             'conversations.manage-flow',
             // Being rung for and answering WhatsApp calls in the dashboard.

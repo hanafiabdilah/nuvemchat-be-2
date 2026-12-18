@@ -65,12 +65,9 @@ class ConversationResource extends JsonResource
             'needs_human' => (bool) $this->needs_human,
             'handoff_reason' => $this->handoff_reason,
             'handoff_at' => $this->handoff_at?->timestamp,
-            // When this thread was closed. Sent so the dashboard can draw the
-            // Reopen button's window without a second request — the tolerance
-            // itself already rides on the connection. Null on rows closed
-            // before the column existed (never backfilled: a guess would
-            // invent resolution times), where the client falls back the same
-            // way ConversationReopen::closedAt() does.
+            // When this thread was closed. Null on rows closed before the
+            // column existed (never backfilled: a guess would invent
+            // resolution times).
             'resolved_at' => $this->resolved_at?->timestamp,
             // Muted threads keep syncing and keep their unread badge; they just
             // raise no toast and play no sound.

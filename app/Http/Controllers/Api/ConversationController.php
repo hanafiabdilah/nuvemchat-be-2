@@ -75,11 +75,11 @@ class ConversationController extends Controller
      * caller reads.
      */
     private const REOPEN_REFUSALS = [
-        ConversationReopen::BLOCKED_DISABLED => 'This connection does not reopen closed conversations.',
         ConversationReopen::BLOCKED_CHANNEL => 'This conversation has no assignee to return it to.',
         ConversationReopen::BLOCKED_NOT_RESOLVED => 'This conversation is not resolved.',
-        ConversationReopen::BLOCKED_EXPIRED => 'This conversation was closed too long ago to be reopened.',
+        ConversationReopen::BLOCKED_WINDOW_CLOSED => 'The reply window of this channel has closed, so this conversation cannot be reopened.',
         ConversationReopen::BLOCKED_ALREADY_OPEN => 'This contact already has an open conversation on this connection.',
+        ConversationReopen::BLOCKED_NOT_LATEST => 'Only the latest conversation with this contact can be reopened.',
     ];
 
     /**
@@ -1746,11 +1746,11 @@ class ConversationController extends Controller
      * Open a closed conversation again and hand it to whoever asked.
      *
      * The counterpart of the automatic routing a returning customer gets
-     * (LastAgentRouter): same connection switch, same tolerance, measured from
-     * the same instant — see ConversationReopen for why the two share one rule
-     * instead of having one each.
+     * (LastAgentRouter), with rules of its own — see ConversationReopen: the
+     * `conversations.reopen` permission (on the route), the contact's latest
+     * conversation only, and the channel's reply window where there is one.
      *
-     * Gated on connection access only, exactly like take-over: the agent doing
+     * Beyond the permission, gated on connection access only, like take-over: the agent doing
      * this is very often *not* the one who closed the thread, which is the
      * whole point of the action. When the thread was somebody else's it also
      * changes hands, and the thread carries a note for each half of that.
@@ -1771,13 +1771,13 @@ class ConversationController extends Controller
 
         if (! $check->allowed) {
             // Stable `code`, worded by the SPA; the English below is for API
-            // callers. `conversation_id` points at the thread that is already
-            // live with this contact, so the dashboard can offer to open it
-            // rather than leave the agent guessing where their customer went.
+            // callers. `conversation_id` points at the thread the agent should
+            // look at instead — the one already live with this contact, or the
+            // newer one — rather than leave them guessing where it went.
             return response()->json(array_filter([
                 'message' => self::REOPEN_REFUSALS[$check->reason] ?? 'This conversation cannot be reopened.',
                 'code' => $check->reason,
-                'conversation_id' => $check->openThread?->id,
+                'conversation_id' => $check->otherThread?->id,
             ], fn ($value) => $value !== null), self::reopenRefusalStatus($check->reason));
         }
 
@@ -1788,15 +1788,16 @@ class ConversationController extends Controller
     }
 
     /**
-     * 409 for the two refusals that mean "the world moved while you were
-     * looking at it" — somebody opened a thread with this contact, or this one
-     * is not closed any more — and 422 for the ones that are a property of the
-     * connection and will read the same however many times it is retried.
+     * 409 for the refusals that mean "the world moved while you were looking
+     * at it" — somebody opened a thread with this contact, a newer one exists,
+     * or this one is not closed any more — and 422 for the ones that are a
+     * property of the channel and read the same however often it is retried.
      */
     private static function reopenRefusalStatus(?string $reason): int
     {
         return in_array($reason, [
             ConversationReopen::BLOCKED_ALREADY_OPEN,
+            ConversationReopen::BLOCKED_NOT_LATEST,
             ConversationReopen::BLOCKED_NOT_RESOLVED,
         ], true) ? 409 : 422;
     }
