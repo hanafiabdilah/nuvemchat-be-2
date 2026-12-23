@@ -96,6 +96,97 @@ class EmailDomainService
         ]);
     }
 
+    /**
+     * Register the domain of every connected mailbox, so nobody has to type it.
+     *
+     * A workspace that connects news@loja.com.br has already said which
+     * domain its campaigns come from; asking for it a second time on another
+     * screen was the part of this page customers did not follow. Run whenever
+     * the summary is read — idempotent, and a domain already registered here
+     * (or a parent of it, which covers its subdomains) costs one query.
+     *
+     * Nothing here throws. Per mailbox, the reason its domain could not be
+     * registered is returned instead (`domain_free_provider`, `domain_taken`,
+     * `ses_refused`), so the page can say it next to that mailbox. A refusal
+     * from SES is remembered for ten minutes: the summary is read on every
+     * page load and by the campaign wizard, and a provider having a bad
+     * moment should not be asked again on each of them.
+     *
+     * @return array<int, string>  connection id => problem code
+     */
+    public function ensureForMailboxes(Tenant $tenant): array
+    {
+        if (! SesConfig::isActive()) {
+            return [];
+        }
+
+        $problems = [];
+        $registered = $tenant->emailSendingDomains()->pluck('domain')->all();
+
+        $mailboxes = $tenant->connections()
+            ->where('channel', \App\Enums\Connection\Channel::Email->value)
+            ->get();
+
+        foreach ($mailboxes as $mailbox) {
+            $address = SesRouting::addressOf($mailbox);
+
+            if ($address === null) {
+                continue;
+            }
+
+            $domain = self::normalize($address);
+
+            if (in_array($domain, self::FREE_PROVIDERS, true)) {
+                $problems[$mailbox->id] = 'domain_free_provider';
+
+                continue;
+            }
+
+            if (self::covers($registered, $domain)) {
+                continue;
+            }
+
+            $failureKey = "email-domain:refused:{$tenant->id}:{$domain}";
+
+            if (\Illuminate\Support\Facades\Cache::has($failureKey)) {
+                $problems[$mailbox->id] = 'ses_refused';
+
+                continue;
+            }
+
+            try {
+                $this->add($tenant, $domain);
+                $registered[] = $domain;
+            } catch (EmailDomainException $e) {
+                $problems[$mailbox->id] = $e->errorCode;
+
+                if ($e->errorCode === 'ses_refused') {
+                    \Illuminate\Support\Facades\Cache::put($failureKey, true, now()->addMinutes(10));
+                }
+            }
+        }
+
+        return $problems;
+    }
+
+    /**
+     * Whether a registered domain covers this one: the same domain, or a
+     * parent of it (DKIM on loja.com.br signs for news.loja.com.br too, which
+     * is how SesRouting::domainFor() matches them).
+     *
+     * @param  array<int, string>  $registered
+     */
+    public static function covers(array $registered, string $domain): bool
+    {
+        foreach ($registered as $candidate) {
+            if ($candidate === $domain || str_ends_with($domain, '.'.$candidate)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public function refresh(EmailSendingDomain $domain): EmailSendingDomain
     {
         try {

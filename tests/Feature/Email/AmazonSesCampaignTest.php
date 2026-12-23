@@ -793,3 +793,48 @@ test('a paused workspace can be lifted from the back office', function () {
 
     expect($tenant->fresh()->email_sending_paused_at)->toBeNull();
 });
+
+test('sender domains follow the connected mailboxes: registered on their own, with a reason when they cannot be', function () {
+    sesEnable();
+    $fake = new class extends SesFakeGateway
+    {
+        public array $created = [];
+
+        public function createDomainIdentity(string $domain): array
+        {
+            $this->created[] = $domain;
+
+            return parent::createDomainIdentity($domain);
+        }
+    };
+    $fake->identityStatus = 'pending';
+    app()->instance(SesGateway::class, $fake);
+
+    $user = BroadcastFixtures::user(['broadcasts.view']);
+    $own = sesMailbox($user, 'news@loja.com.br');
+    $sub = sesMailbox($user, 'vendas@sp.loja.com.br');
+    $free = sesMailbox($user, 'loja@gmail.com');
+
+    $other = BroadcastFixtures::user(['broadcasts.view']);
+    EmailSendingDomain::query()->create(['tenant_id' => $other->tenant_id, 'domain' => 'concorrente.com', 'status' => 'verified', 'dkim_tokens' => []]);
+    $taken = sesMailbox($user, 'oi@concorrente.com');
+
+    $summary = $this->actingAs($user)->getJson('/api/email-sending')->assertOk();
+
+    // One registration for loja.com.br: the subdomain is covered by its parent.
+    expect($fake->created)->toBe(['loja.com.br'])
+        ->and($summary->json('data.domains'))->toHaveCount(1)
+        ->and($summary->json('data.domains.0.domain'))->toBe('loja.com.br');
+
+    $byId = collect($summary->json('data.connections'))->keyBy('id');
+    $domainId = $summary->json('data.domains.0.id');
+
+    expect($byId[$own->id]['domain_id'])->toBe($domainId)
+        ->and($byId[$sub->id]['domain_id'])->toBe($domainId)
+        ->and($byId[$free->id]['problem'])->toBe('domain_free_provider')
+        ->and($byId[$taken->id]['problem'])->toBe('domain_taken');
+
+    // Reading it again registers nothing new.
+    $this->actingAs($user)->getJson('/api/email-sending')->assertOk();
+    expect($fake->created)->toBe(['loja.com.br']);
+});

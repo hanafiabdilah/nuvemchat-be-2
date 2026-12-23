@@ -29,15 +29,35 @@ class EmailSendingController extends Controller
     {
         $tenant = $request->user()->tenant;
 
+        // The domains follow the mailboxes: whatever is connected gets its
+        // domain registered here, without anybody typing it.
+        $problems = $this->domains->ensureForMailboxes($tenant);
+
+        $domains = $tenant->emailSendingDomains()->orderBy('domain')->get();
+
         $connections = $tenant->connections()
             ->where('channel', \App\Enums\Connection\Channel::Email->value)
             ->get()
-            ->map(fn ($connection) => [
-                'id' => $connection->id,
-                'name' => $connection->name,
-                'address' => SesRouting::addressOf($connection),
-                'route' => SesRouting::routeFor($connection),
-            ])
+            ->map(function ($connection) use ($domains, $problems) {
+                $address = SesRouting::addressOf($connection);
+                $domain = $address !== null ? EmailDomainService::normalize($address) : null;
+                $match = $domain === null ? null : $domains
+                    ->filter(fn (EmailSendingDomain $d) => EmailDomainService::covers([$d->domain], $domain))
+                    ->sortByDesc(fn (EmailSendingDomain $d) => strlen($d->domain))
+                    ->first();
+
+                return [
+                    'id' => $connection->id,
+                    'name' => $connection->name,
+                    'address' => $address,
+                    'route' => SesRouting::routeFor($connection),
+                    // The registered domain this mailbox sends from, if any.
+                    'domain_id' => $match?->id,
+                    // Why it has none: a free provider, a domain another
+                    // workspace registered, or SES refusing for now.
+                    'problem' => $match === null ? ($problems[$connection->id] ?? null) : null,
+                ];
+            })
             ->values();
 
         return response()->json([
@@ -46,7 +66,7 @@ class EmailSendingController extends Controller
                 'paused' => $tenant->email_sending_paused_at !== null,
                 'paused_reason' => $tenant->email_sending_paused_reason,
                 'usage' => $this->billing->summary($tenant),
-                'domains' => $tenant->emailSendingDomains()->orderBy('domain')->get()->map(fn ($d) => $this->present($d))->values(),
+                'domains' => $domains->map(fn ($d) => $this->present($d))->values(),
                 'connections' => $connections,
             ],
         ]);
