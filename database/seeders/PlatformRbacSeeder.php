@@ -71,6 +71,11 @@ class PlatformRbacSeeder extends Seeder
         // than behind the credentials screen that configures it.
         'bo.numbers.view',
         'bo.reports.export',
+        // Every per-use selling price — AI markup and models, virtual numbers,
+        // prospecting, campaign e-mail — on one page. Apart
+        // from bo.settings.manage: holding a provider's credentials is not the
+        // same job as deciding what the platform charges for it.
+        'bo.pricing.manage',
         // Granting a feature outside the plan bypasses billing; kept apart from
         // bo.subscriptions.manage so it can be handed out separately.
         'bo.entitlements.manage',

@@ -165,59 +165,6 @@ class AdminCreditController extends Controller
     }
 
     /**
-     * Change the commercial numbers of the rental offering.
-     *
-     * These are prices, and prices are set by whoever runs the business — a
-     * markup that needs a deploy is a markup nobody adjusts. Stored in the
-     * `settings` table, the same DB-only pattern as the payment service and ProxyBR
-     * credentials.
-     *
-     * ⚠️ Changing them is not retroactive, and that is the point: every debit
-     * copies the rate and markup it used onto its own ledger row, so a charge
-     * from March still explains itself in July.
-     *
-     * `markup_pct` may be zero — running the offering at cost is a legitimate
-     * decision (a promotion, a migration) — but the rate may not: a zero rate
-     * would price every run at the fallback and read as if the hub had stopped
-     * reporting cost, which is a misconfiguration disguised as a different
-     * problem.
-     */
-    public function updatePricing(Request $request): JsonResponse
-    {
-        // Each field is optional on its own, because the two halves of this
-        // block are set on different screens: the margin, the FX rate and the
-        // fallback price belong with the offering (AI Tokens, beside the model
-        // list they price), while the top-up floor and the low-balance warning
-        // belong with the balances. A screen must be able to save its half
-        // without resending the other's.
-        $validated = $request->validate([
-            'markup_pct' => ['sometimes', 'numeric', 'min:0', 'max:1000'],
-            'usd_brl_rate' => ['sometimes', 'numeric', 'min:0.01', 'max:1000'],
-            'fallback_run_cents' => ['sometimes', 'integer', 'min:0', 'max:100000'],
-            'min_topup_cents' => ['sometimes', 'integer', 'min:1', 'max:10000000'],
-            'low_balance_cents' => ['sometimes', 'integer', 'min:0', 'max:10000000'],
-        ]);
-
-        abort_if($validated === [], 422, 'Nothing to update.');
-
-        $before = CreditPricing::settings();
-
-        CreditPricing::store($validated);
-
-        AuditLog::record(
-            'credit.pricing_updated',
-            'Changed: '.implode(', ', array_keys($validated)),
-            ['before' => $before, 'after' => CreditPricing::settings()],
-            $request->user(),
-        );
-
-        return response()->json([
-            'message' => 'Pricing updated',
-            'pricing' => CreditPricing::settings(),
-        ]);
-    }
-
-    /**
      * Set one market's top-up floor and low-balance warning, in its currency.
      *
      * In the home market this edits the platform numbers every other market is

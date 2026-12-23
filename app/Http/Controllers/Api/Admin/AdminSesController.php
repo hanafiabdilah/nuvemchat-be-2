@@ -7,13 +7,10 @@ use App\Models\AuditLog;
 use App\Models\EmailSendingDomain;
 use App\Models\Setting;
 use App\Models\Tenant;
-use App\Services\Email\Ses\CampaignEmailPricing;
 use App\Services\Email\Ses\SesAccountState;
 use App\Services\Email\Ses\SesConfig;
 use App\Services\Email\Ses\SesGateway;
 use App\Services\Email\Ses\SesReputationGuard;
-use App\Services\Money\ExchangeRates;
-use App\Services\Money\MarketMoney;
 use Aws\Exception\AwsException;
 use Illuminate\Http\Request;
 
@@ -37,13 +34,11 @@ class AdminSesController extends Controller
             'region' => ['sometimes', 'string', 'regex:/^[a-z]{2}-[a-z]+-\d$/'],
             'configuration_set' => ['sometimes', 'string', 'regex:/^[A-Za-z0-9_-]{1,64}$/'],
             'enabled' => ['sometimes', 'boolean'],
-            'cost_usd_per_1000' => ['sometimes', 'numeric', 'min:0', 'max:100'],
-            'attachment_cost_usd_per_gb' => ['sometimes', 'numeric', 'min:0', 'max:100'],
-            'markup_pct' => ['sometimes', 'numeric', 'min:0', 'max:10000'],
         ]);
 
-        // Secrets only replaced when a new value is typed: saving the markup
-        // alone must not wipe the key that sends every campaign.
+        // Secrets only replaced when a new value is typed: saving the region
+        // alone must not wipe the key that sends every campaign. Prices live on
+        // the Pricing page (AdminPricingController).
         if (! empty($data['access_key_id'])) {
             Setting::set(SesConfig::KEY_ACCESS_KEY_ID, trim($data['access_key_id']));
         }
@@ -60,10 +55,8 @@ class AdminSesController extends Controller
             Setting::set(SesConfig::KEY_ENABLED, $data['enabled'] ? '1' : '0');
         }
 
-        CampaignEmailPricing::store($data);
-
         AuditLog::record('ses.settings_updated', 'Updated the Amazon SES settings', array_intersect_key($data, array_flip([
-            'region', 'configuration_set', 'enabled', 'cost_usd_per_1000', 'attachment_cost_usd_per_gb', 'markup_pct',
+            'region', 'configuration_set', 'enabled',
         ])) + [
             'access_key_changed' => ! empty($data['access_key_id']),
             'secret_changed' => ! empty($data['secret_access_key']),
@@ -140,8 +133,6 @@ class AdminSesController extends Controller
     /** @return array<string, mixed> */
     private function summary(): array
     {
-        $baseCurrency = MarketMoney::baseCurrency();
-
         return [
             'access_key_id_set' => SesConfig::accessKeyId() !== null,
             'access_key_id_preview' => $this->mask(SesConfig::accessKeyId()),
@@ -152,12 +143,6 @@ class AdminSesController extends Controller
             'sns_topic_arn' => SesConfig::snsTopicArn(),
             // Read-only: the address SNS posts to.
             'webhook_url' => route('webhook.ses'),
-            'pricing' => CampaignEmailPricing::settings() + [
-                'currency' => $baseCurrency,
-                'block_price_cents' => CampaignEmailPricing::blockPriceCents($baseCurrency),
-                'data_block_price_cents' => CampaignEmailPricing::dataBlockPriceCents($baseCurrency),
-                'usd_rate' => ExchangeRates::perUsd($baseCurrency),
-            ],
             'domains' => [
                 'total' => EmailSendingDomain::query()->count(),
                 'verified' => EmailSendingDomain::query()->where('status', EmailSendingDomain::STATUS_VERIFIED)->count(),

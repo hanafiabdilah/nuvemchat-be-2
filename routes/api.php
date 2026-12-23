@@ -21,6 +21,7 @@ use App\Http\Controllers\Api\Admin\AdminPaymentServiceController;
 use App\Http\Controllers\Api\Admin\AdminCouponController;
 use App\Http\Controllers\Api\Admin\AdminPlanController;
 use App\Http\Controllers\Api\Admin\AdminReportController;
+use App\Http\Controllers\Api\Admin\AdminPricingController;
 use App\Http\Controllers\Api\Admin\AdminSettingsController;
 use App\Http\Controllers\Api\Admin\AdminStorageController;
 use App\Http\Controllers\Api\Admin\AdminSubscriptionController;
@@ -1652,25 +1653,6 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
             // The top-up floor and the low-balance warning of one market, in
             // that market's own money.
             Route::put('/credits/balance-settings', [AdminCreditController::class, 'updateBalanceSettings']);
-            // The markup and FX rate the whole offering is priced on. Under the
-            // credits permission rather than the token pool's: setting a price
-            // is a commercial act, not custody of the platform's secrets.
-            Route::put('/credits/pricing', [AdminCreditController::class, 'updatePricing'])
-                ->withoutMiddleware('permission:bo.credits.manage')
-                ->middleware('permission:bo.ai-tokens.manage|bo.credits.manage');
-            // Per-model list prices and margins. The margin is real (it prices
-            // the run); the list price is shown to customers but never billed —
-            // see the ai_model_prices migration.
-            // The model catalogue lives on the AI Tokens page — it is the
-            // offering, not a balance — so that permission has to reach it.
-            Route::middleware(['permission:bo.ai-tokens.manage|bo.credits.manage'])
-                ->withoutMiddleware('permission:bo.credits.manage')
-                ->group(function () {
-                    Route::get('/credits/models', [AdminCreditController::class, 'models']);
-                    Route::post('/credits/models', [AdminCreditController::class, 'upsertModel']);
-                    Route::post('/credits/models/reorder', [AdminCreditController::class, 'reorderModels']);
-                    Route::delete('/credits/models/{model}', [AdminCreditController::class, 'destroyModel']);
-                });
             Route::get('/customers/{tenant}/credits', [AdminCreditController::class, 'show']);
             Route::post('/customers/{tenant}/credits/adjust', [AdminCreditController::class, 'adjust']);
         });
@@ -1692,11 +1674,25 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
         // the disk that is sold rather than absorbed (the media galleries).
         Route::get('/storage', [AdminStorageController::class, 'index'])
             ->middleware('permission:bo.storage.view');
-        // Changing what a gigabyte sells for is a commercial decision, not a
-        // reporting one — so it takes the settings permission, not the one that
-        // opens the page.
-        Route::put('/storage/gallery-pricing', [AdminStorageController::class, 'updatePricing'])
-            ->middleware('permission:bo.settings.manage');
+        // Every price the platform charges per use — AI, virtual numbers,
+        // prospecting, campaign e-mail — on one page under one
+        // permission. The integration screens hold credentials only.
+        Route::middleware('permission:bo.pricing.manage')->prefix('pricing')->group(function () {
+            Route::get('/', [AdminPricingController::class, 'index']);
+            Route::put('/ai', [AdminPricingController::class, 'updateAi']);
+            // Per-model list prices and margins. The margin is real (it prices
+            // the run); the list price is shown to customers but never billed —
+            // see the ai_model_prices migration.
+            Route::get('/ai-models', [AdminCreditController::class, 'models']);
+            Route::post('/ai-models', [AdminCreditController::class, 'upsertModel']);
+            Route::post('/ai-models/reorder', [AdminCreditController::class, 'reorderModels']);
+            Route::delete('/ai-models/{model}', [AdminCreditController::class, 'destroyModel']);
+            Route::put('/numbers', [AdminPricingController::class, 'updateNumbers']);
+            // Calls API Way, so kept off index(): the page opens without it.
+            Route::get('/numbers/catalog', [AdminPricingController::class, 'numbersCatalog']);
+            Route::put('/prospecting', [AdminPricingController::class, 'updateProspecting']);
+            Route::put('/email', [AdminPricingController::class, 'updateEmail']);
+        });
 
         // Volume and backlog per customer. Deliberately not a message reader —
         // impersonation is the audited path for actually looking at a thread.

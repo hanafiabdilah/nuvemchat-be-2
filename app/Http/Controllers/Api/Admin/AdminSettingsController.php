@@ -18,7 +18,6 @@ use App\Services\FeedSpark\FeedSparkConfig;
 use App\Services\Notification\NotificationConfig;
 use App\Services\Notification\NotificationProviderFactory;
 use App\Services\VirtualNumbers\ApiwayNumbersConfig;
-use App\Services\VirtualNumbers\NumberPricing;
 use App\Services\Prospecting\ProspectingConfig;
 use App\Services\Youtube\YoutubeConfig;
 use Illuminate\Http\Request;
@@ -71,19 +70,12 @@ class AdminSettingsController extends Controller
                     'webhook_url' => ApiwayNumbersConfig::webhookUrl(),
                     'webhook_secret_set' => ! empty($numbersWebhookSecret),
                     'webhook_secret_preview' => $this->mask($numbersWebhookSecret),
-                    // Commercial half, edited on the same tab: the markup is
-                    // meaningless without the catalog cost beside it, which the
-                    // test-connection call supplies.
-                    'markup_pct' => NumberPricing::markupPct(),
-                    'app_prices' => NumberPricing::appPrices(),
                 ],
                 // Prospecting: the CNPJá key that searches the CNPJ register.
                 'prospecting' => [
                     'cnpja_api_key_set' => ProspectingConfig::cnpjAvailable(),
                     'cnpja_api_key_preview' => $this->mask(ProspectingConfig::cnpjaApiKey()),
                     'enabled' => ProspectingConfig::enabled(),
-                    // Per business delivered, in the platform's base currency.
-                    'price_cents' => ProspectingConfig::basePriceCents(),
                     // Copied from the CNPJá plan by hand: their API does not
                     // expose the quota, and CnpjaUsage measures against these.
                     'cnpja_monthly_quota' => ProspectingConfig::cnpjaMonthlyQuota(),
@@ -251,15 +243,11 @@ class AdminSettingsController extends Controller
 
             'prospecting' => ['sometimes', 'array'],
             'prospecting.cnpja_api_key' => ['nullable', 'string', 'max:512'],
-            'prospecting.price_cents' => ['sometimes', 'integer', 'min:0', 'max:100000'],
             'prospecting.cnpja_monthly_quota' => ['sometimes', 'integer', 'min:0', 'max:100000000'],
             'prospecting.cnpja_renewal_day' => ['sometimes', 'integer', 'min:1', 'max:28'],
             'apiway_numbers' => ['sometimes', 'array'],
             'apiway_numbers.base_url' => ['sometimes', 'url', 'max:255'],
             'apiway_numbers.token' => ['nullable', 'string', 'max:512'],
-            'apiway_numbers.markup_pct' => ['sometimes', 'numeric', 'min:0', 'max:1000'],
-            'apiway_numbers.app_prices' => ['sometimes', 'array'],
-            'apiway_numbers.app_prices.*' => ['nullable', 'integer', 'min:0', 'max:10000000'],
 
             'payment_service' => ['sometimes', 'array'],
             'payment_service.base_url' => ['nullable', 'url', 'max:255'],
@@ -383,13 +371,13 @@ class AdminSettingsController extends Controller
             }
         }
 
-        if ($request->has('prospecting')) {
+        // Keys present only for what the validator kept: a client still sending
+        // a price here (prices moved to the Pricing page) must not reach a
+        // missing index.
+        if (isset($validated['prospecting'])) {
             // Secret: only replaced when a new value is supplied.
             if (! empty($validated['prospecting']['cnpja_api_key'])) {
                 Setting::set(ProspectingConfig::KEY_CNPJA_API_KEY, trim((string) $validated['prospecting']['cnpja_api_key']));
-            }
-            if (array_key_exists('price_cents', $validated['prospecting'])) {
-                Setting::set(ProspectingConfig::KEY_PRICE_CENTS, (string) (int) $validated['prospecting']['price_cents']);
             }
             if (array_key_exists('cnpja_monthly_quota', $validated['prospecting'])) {
                 Setting::set(ProspectingConfig::KEY_CNPJA_MONTHLY_QUOTA, (string) (int) $validated['prospecting']['cnpja_monthly_quota']);
@@ -399,7 +387,7 @@ class AdminSettingsController extends Controller
             }
         }
 
-        if ($request->has('apiway_numbers')) {
+        if (isset($validated['apiway_numbers'])) {
             $numbers = $validated['apiway_numbers'];
 
             if (array_key_exists('base_url', $numbers)) {
@@ -407,12 +395,11 @@ class AdminSettingsController extends Controller
             }
 
             // Secret: only replaced when a new value is supplied, so saving the
-            // markup alone cannot wipe the token that sells numbers.
+            // base URL alone cannot wipe the token that sells numbers. Prices
+            // live on the Pricing page (AdminPricingController).
             if (! empty($numbers['token'])) {
                 Setting::set(ApiwayNumbersConfig::KEY_TOKEN, $numbers['token']);
             }
-
-            NumberPricing::store($numbers);
         }
 
         if ($request->has('payment_service')) {

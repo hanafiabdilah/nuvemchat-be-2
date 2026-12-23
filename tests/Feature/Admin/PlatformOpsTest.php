@@ -252,27 +252,6 @@ test('the storage page reports the half of the disk that is sold', function () {
         ->and($res->json('data.gallery.by_tenant.0.tenant_id'))->toBe($tenant->id);
 });
 
-test('changing the gallery price takes the settings permission, not the reporting one', function () {
-    $this->actingAs(opsAdmin(['bo.storage.view']), 'sanctum')
-        ->putJson('/api/admin/storage/gallery-pricing', [
-            'price_per_gb_cents' => 300,
-            'min_rent_gb' => 1,
-            'max_rent_gb' => 500,
-        ])
-        ->assertForbidden();
-
-    $this->actingAs(opsAdmin(['bo.settings.manage']), 'sanctum')
-        ->putJson('/api/admin/storage/gallery-pricing', [
-            'price_per_gb_cents' => 300,
-            'min_rent_gb' => 1,
-            'max_rent_gb' => 500,
-        ])
-        ->assertOk()
-        ->assertJsonPath('data.price_per_gb_cents', 300);
-
-    expect(\App\Services\Gallery\GalleryPricing::pricePerGbCents())->toBe(300);
-});
-
 test('purged media stops counting against the customer', function () {
     Storage::fake('local');
     $conversation = opsConversation(opsTenant());

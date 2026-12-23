@@ -6,7 +6,6 @@ use App\Enums\Conversation\Type;
 use App\Enums\Gallery\StorageRentalStatus;
 use App\Enums\Message\AttachmentStatus;
 use App\Http\Controllers\Controller;
-use App\Models\AuditLog;
 use App\Models\GalleryAsset;
 use App\Models\GalleryStorageRental;
 use App\Models\Message;
@@ -174,46 +173,6 @@ class AdminStorageController extends Controller
                 'currency' => $rental?->currency ?: ($tenant?->currency() ?? \App\Services\Money\MarketMoney::baseCurrency()),
             ];
         })->values()->all();
-    }
-
-    /**
-     * Set what a rented gigabyte-month costs, and the bounds on how many can be
-     * rented from the dashboard.
-     *
-     * Lives next to the storage figures rather than with the other commercial
-     * settings because the price of a gigabyte is only meaningful beside the
-     * count of gigabytes — and because that is the screen an operator is on
-     * when the number stops looking right.
-     */
-    public function updatePricing(Request $request)
-    {
-        $validated = $request->validate([
-            'price_per_gb_cents' => ['required', 'integer', 'min:1', 'max:1000000'],
-            'min_rent_gb' => ['required', 'integer', 'min:1', 'max:10000'],
-            'max_rent_gb' => ['required', 'integer', 'min:1', 'max:100000'],
-        ]);
-
-        if ($validated['max_rent_gb'] < $validated['min_rent_gb']) {
-            return response()->json([
-                'message' => 'The maximum must not be below the minimum.',
-                'errors' => ['max_rent_gb' => ['The maximum must not be below the minimum.']],
-            ], 422);
-        }
-
-        GalleryPricing::store($validated);
-
-        AuditLog::record(
-            'gallery.pricing.update',
-            sprintf(
-                'Gallery storage priced at %d cents/GB (rentable %d–%d GB)',
-                $validated['price_per_gb_cents'],
-                $validated['min_rent_gb'],
-                $validated['max_rent_gb'],
-            ),
-            $validated,
-        );
-
-        return response()->json(['data' => GalleryPricing::settings()]);
     }
 
     private function totals($query): array

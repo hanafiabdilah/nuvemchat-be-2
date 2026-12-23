@@ -736,7 +736,7 @@ function sesAdmin(): \App\Models\Admin
     return $admin;
 }
 
-test('the back office keeps the secret, stores the topic before subscribing, and prices a block', function () {
+test('the back office keeps the secret and stores the topic before subscribing', function () {
     $fake = new class extends SesFakeGateway
     {
         public ?string $topicAtSubscribe = null;
@@ -760,19 +760,14 @@ test('the back office keeps the secret, stores the topic before subscribing, and
         'secret_access_key' => 'super-secret',
         'region' => 'sa-east-1',
         'enabled' => true,
-        'cost_usd_per_1000' => 0.10,
-        'markup_pct' => 150,
     ])->assertOk()
         ->assertJsonPath('data.access_key_id_preview', '••••1234')
-        ->assertJsonPath('data.pricing.markup_pct', 150)
-        // US$0.10 × 2.5 × R$5.60 = R$1.40
-        ->assertJsonPath('data.pricing.block_price_cents', 140)
-        // Attachments: the default US$0.12/GB × 2.5 × R$5.60 = R$1.68
-        ->assertJsonPath('data.pricing.data_block_price_cents', 168)
+        // Prices live on the Pricing page, not beside the credentials.
+        ->assertJsonMissingPath('data.pricing')
         ->assertJsonMissing(['secret_access_key' => 'super-secret']);
 
-    // Saving the price alone does not wipe the secret.
-    $this->actingAs($admin, 'sanctum')->putJson('/api/admin/ses', ['markup_pct' => 100])->assertOk();
+    // Saving the region alone does not wipe the secret.
+    $this->actingAs($admin, 'sanctum')->putJson('/api/admin/ses', ['region' => 'us-east-1'])->assertOk();
     expect(SesConfig::secretAccessKey())->toBe('super-secret');
 
     $this->actingAs($admin, 'sanctum')->getJson('/api/admin/ses/test')->assertOk()->assertJsonPath('data.production_access', true);
