@@ -63,10 +63,6 @@ class PlatformRbacSeeder extends Seeder
         'bo.health.view',
         'bo.storage.view',
         'bo.conversations.view',
-        // The realtime wallboard. Metadata only, like bo.conversations.view,
-        // but kept separate so a NOC screen can be handed out without the
-        // per-customer volume reporting alongside it.
-        'bo.live.view',
         // The CNPJá quota the prospecting searches spend (dashboard tab).
         'bo.prospecting.view',
         // Virtual numbers rented from API Way, across every workspace. An

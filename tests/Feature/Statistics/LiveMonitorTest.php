@@ -12,6 +12,7 @@ use App\Models\Flow;
 use App\Models\Message;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Live\LiveMonitor;
 use App\Services\Messaging\ExpiredWindowResolver;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -86,10 +87,34 @@ function liveMessage(Conversation $conversation, SenderType $sender, ?Carbon $at
     return $message->fresh();
 }
 
+/**
+ * What the live monitor tells this person, everything at once — the same
+ * engine the Back Office Live tab and the MCP get_live tool read (the tenant
+ * page that used to front it is gone). Round-tripped through JSON so the
+ * assertions see what goes on the wire.
+ *
+ * @param  array{scope?: string, after_id?: int}  $query
+ * @return array<string, mixed>
+ */
+function liveRead(User $user, array $query = []): array
+{
+    $monitor = LiveMonitor::forUser($user, $query['scope'] ?? LiveMonitor::SCOPE_ALL);
+    $events = $monitor->feed($query['after_id'] ?? null, LiveMonitor::FEED_LIMIT);
+
+    return json_decode(json_encode([
+        'cursor' => $monitor->cursorFor($events),
+        'events' => $events,
+        'pulse' => $monitor->pulse(),
+        'status_updates' => $monitor->statusUpdates(),
+        'activity' => $monitor->activity(),
+        'agents' => $monitor->agents(),
+    ]), true);
+}
+
 it('answers for a workspace with no traffic at all', function () {
     $user = liveOwner();
 
-    $data = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data');
+    $data = liveRead($user);
 
     expect($data['events'])->toBe([])
         ->and($data['pulse']['inbound_60s'])->toBe(0)
@@ -105,7 +130,7 @@ it('never puts message content on the wire', function () {
     $conversation = liveConversation(liveConnection($user));
     liveMessage($conversation, SenderType::Incoming);
 
-    $body = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->getContent();
+    $body = json_encode(liveRead($user));
 
     expect($body)->not->toContain('segredo do cliente');
 });
@@ -119,7 +144,7 @@ it('streams inbound and outbound with who sent them', function () {
     liveMessage($conversation, SenderType::Incoming);
     liveMessage($conversation, SenderType::Outgoing, null, ['sent_by_user_id' => $agent->id]);
 
-    $events = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data.events');
+    $events = liveRead($user)['events'];
 
     expect($events)->toHaveCount(2)
         ->and($events[0]['direction'])->toBe('in')
@@ -143,7 +168,7 @@ it('tells an automated reply apart from an agent and from an authorless one', fu
     liveMessage($conversation, SenderType::Outgoing, null, ['sent_by_flow_id' => $flow->id]);
     liveMessage($conversation, SenderType::Outgoing);
 
-    $events = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data.events');
+    $events = liveRead($user)['events'];
 
     expect($events[0]['actor'])->toBe(['kind' => 'flow', 'name' => 'Boas-vindas'])
         ->and($events[1]['actor'])->toBe(['kind' => 'system', 'name' => null]);
@@ -156,38 +181,29 @@ it('leaves system notes out of the outbound lane', function () {
     liveMessage($conversation, SenderType::Outgoing, null, ['message_type' => MessageType::Info]);
     liveMessage($conversation, SenderType::Incoming);
 
-    $events = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data.events');
+    $events = liveRead($user)['events'];
 
     expect($events)->toHaveCount(1)
         ->and($events[0]['direction'])->toBe('in');
 });
 
-it('returns only what happened after the cursor, and holds it when nothing did', function () {
+it('returns only what happened after the cursor', function () {
     $user = liveOwner();
     $conversation = liveConversation(liveConnection($user));
 
     $first = liveMessage($conversation, SenderType::Incoming);
 
-    $cursor = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data.cursor');
+    $cursor = liveRead($user)['cursor'];
     expect($cursor)->toBe($first->id);
 
     $second = liveMessage($conversation, SenderType::Outgoing);
 
-    $delta = $this->actingAs($user)->getJson("/api/statistics/live?after_id={$cursor}")->assertOk()->json('data');
+    $delta = liveRead($user, ['after_id' => $cursor]);
 
     expect($delta['events'])->toHaveCount(1)
         ->and($delta['events'][0]['id'])->toBe($second->id)
         ->and($delta['cursor'])->toBe($second->id)
-        // A delta is the fast tick: the aggregates are not recomputed for it.
-        ->and($delta)->not->toHaveKey('pulse');
-
-    $empty = $this->actingAs($user)->getJson("/api/statistics/live?after_id={$second->id}&full=1")->assertOk()->json('data');
-
-    expect($empty['events'])->toBe([])
-        // The cursor must not rewind on an empty delta, or the next poll
-        // replays everything the client already drew.
-        ->and($empty['cursor'])->toBe($second->id)
-        ->and($empty)->toHaveKey('pulse');
+        ->and(liveRead($user, ['after_id' => $second->id])['events'])->toBe([]);
 });
 
 it('reports a receipt that landed after the row was drawn', function () {
@@ -201,10 +217,7 @@ it('reports a receipt that landed after the row was drawn', function () {
     // creating one, so the keyset delta can never carry it.
     $sent->update(['read_at' => now()]);
 
-    $data = $this->actingAs($user)
-        ->getJson("/api/statistics/live?after_id={$untouched->id}&full=1")
-        ->assertOk()
-        ->json('data');
+    $data = liveRead($user, ['after_id' => $untouched->id]);
 
     expect($data['events'])->toBe([])
         ->and($data['status_updates'])->toBe([['id' => $sent->id, 'status' => 'read']])
@@ -226,7 +239,7 @@ it('hides the stream of connections an agent was not given', function () {
     liveMessage(liveConversation($mine), SenderType::Incoming);
     liveMessage(liveConversation($theirs), SenderType::Incoming);
 
-    $events = $this->actingAs($agent->fresh())->getJson('/api/statistics/live')->assertOk()->json('data.events');
+    $events = liveRead($agent->fresh())['events'];
 
     expect($events)->toHaveCount(1)
         ->and($events[0]['connection']['name'])->toBe('Minha');
@@ -250,8 +263,8 @@ it('does not let one viewer\'s cached counters answer another\'s question', func
     liveMessage(liveConversation($theirs), SenderType::Incoming);
     liveMessage(liveConversation($theirs), SenderType::Incoming);
 
-    $ownerPulse = $this->actingAs($owner)->getJson('/api/statistics/live')->assertOk()->json('data.pulse');
-    $agentPulse = $this->actingAs($agent->fresh())->getJson('/api/statistics/live')->assertOk()->json('data.pulse');
+    $ownerPulse = liveRead($owner)['pulse'];
+    $agentPulse = liveRead($agent->fresh())['pulse'];
 
     expect($ownerPulse['inbound_window'])->toBe(3)
         ->and($agentPulse['inbound_window'])->toBe(1);
@@ -266,7 +279,7 @@ it('reads presence off the heartbeat and names what the agent is on', function (
     $conversation = liveConversation($connection, ['user_id' => $agent->id, 'status' => ConversationStatus::Active]);
     liveMessage($conversation, SenderType::Outgoing, null, ['sent_by_user_id' => $agent->id]);
 
-    $agents = collect($this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data.agents'))
+    $agents = collect(liveRead($user)['agents'])
         ->keyBy('name');
 
     expect($agents['Carla']['presence'])->toBe('active')
@@ -276,15 +289,6 @@ it('reads presence off the heartbeat and names what the agent is on', function (
         // Never signed in, so no heartbeat — offline, not "unknown".
         ->and($agents['Owner']['presence'])->toBe('offline')
         ->and($agents['Owner']['handling'])->toBeNull();
-});
-
-it('withholds the roster from someone without the agent statistics permission', function () {
-    $user = liveOwner(['statistics.tenant.view']);
-
-    $data = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data');
-
-    expect($data['agents'])->toBeNull()
-        ->and($data['pulse'])->not->toBeNull();
 });
 
 /* ------------------------------------------------------- the activity lane */
@@ -309,7 +313,7 @@ it('reports what agents did to conversations, newest first', function () {
     $this->actingAs($owner)->postJson("/api/conversations/{$done->id}/resolve")->assertOk();
 
     $activity = collect(
-        $this->actingAs($owner)->getJson('/api/statistics/live')->assertOk()->json('data.activity')
+        liveRead($owner)['activity']
     );
 
     $codes = $activity->pluck('code');
@@ -346,7 +350,7 @@ it('shows a handoff as activity, because that is work arriving', function () {
         'handoff_at' => now(),
     ]);
 
-    $activity = $this->actingAs($owner)->getJson('/api/statistics/live')->assertOk()->json('data.activity');
+    $activity = liveRead($owner)['activity'];
 
     expect($activity)->toHaveCount(1)
         ->and($activity[0]['code'])->toBe('conversation_handoff')
@@ -364,7 +368,7 @@ it('counts an auto-closed thread once, and credits nobody for it', function () {
 
     expect(ExpiredWindowResolver::resolve($conversation->fresh()))->toBeTrue();
 
-    $activity = $this->actingAs($owner)->getJson('/api/statistics/live')->assertOk()->json('data.activity');
+    $activity = liveRead($owner)['activity'];
 
     expect($activity)->toHaveCount(1)
         ->and($activity[0]['code'])->toBe('messaging_window_expired')
@@ -380,7 +384,7 @@ it('keeps system notes out of the message lanes and in the activity one', functi
 
     $this->actingAs($owner)->postJson("/api/conversations/{$conversation->id}/resolve")->assertOk();
 
-    $data = $this->actingAs($owner)->getJson('/api/statistics/live')->assertOk()->json('data');
+    $data = liveRead($owner);
 
     expect(collect($data['events'])->pluck('message_type'))->not->toContain('info')
         ->and($data['activity'])->toHaveCount(1);
@@ -403,10 +407,7 @@ it('measures chat and e-mail apart, and both together', function () {
     liveMessage(liveConversation($mail), SenderType::Incoming);
     liveMessage(liveConversation($mail), SenderType::Incoming);
 
-    $read = fn (string $scope) => $this->actingAs($owner)
-        ->getJson("/api/statistics/live?scope={$scope}")
-        ->assertOk()
-        ->json('data');
+    $read = fn (string $scope) => liveRead($owner, ['scope' => $scope]);
 
     $all = $read('all');
     $chatOnly = $read('chat');
@@ -420,12 +421,6 @@ it('measures chat and e-mail apart, and both together', function () {
         ->and($mailOnly['events'])->toHaveCount(2)
         ->and($mailOnly['pulse']['inbound_window'])->toBe(2)
         ->and($mailOnly['events'][0]['channel'])->toBe('email');
-});
-
-it('rejects an inbox scope it does not know', function () {
-    $owner = liveOwner();
-
-    $this->actingAs($owner)->getJson('/api/statistics/live?scope=sms')->assertStatus(422);
 });
 
 it('counts the queue and how long its oldest thread has waited', function () {
@@ -445,7 +440,7 @@ it('counts the queue and how long its oldest thread has waited', function () {
     ]);
     liveMessage($active, SenderType::Incoming);
 
-    $pulse = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data.pulse');
+    $pulse = liveRead($user)['pulse'];
 
     expect($pulse['waiting'])->toBe(1)
         ->and($pulse['waiting_unassigned'])->toBe(1)
@@ -494,7 +489,7 @@ it('leaves out queue rows nobody can act on', function () {
     ]);
     liveMessage($stale, SenderType::Incoming, now()->subDays(30));
 
-    $pulse = $this->actingAs($user)->getJson('/api/statistics/live')->assertOk()->json('data.pulse');
+    $pulse = liveRead($user)['pulse'];
 
     expect($pulse['waiting'])->toBe(1)
         ->and($pulse['waiting_unassigned'])->toBe(1)

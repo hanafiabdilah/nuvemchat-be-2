@@ -24,18 +24,18 @@ use Illuminate\Support\Facades\DB;
  * queue, and is traffic still flowing. This class answers only that, and only
  * about the last few minutes.
  *
+ * Read by one caller today: the MCP get_live tool. (The dashboard's Live page
+ * and the Back Office Live tab that used to read it are gone.)
+ *
  * It is deliberately **metadata-only**. The feed says a text message arrived
  * from a contact on a WhatsApp connection and that an agent answered it four
  * seconds later; it never carries a single character of what either of them
- * wrote. That keeps one implementation honest on both surfaces: the Back
- * Office reads the same rows as the tenant dashboard, and platform staff watching
- * a wallboard are not quietly reading other companies' customer conversations.
- * The audited path for actually looking at a thread is still impersonation.
+ * wrote.
  *
  * Scoping is fixed at construction and nothing here reaches around it:
  * {@see forUser()} narrows to a tenant *and* to the connections that user was
  * assigned (an agent with one inbox must not watch the rest of the workspace
- * stream past), {@see forPlatform()} spans every tenant or one named tenant.
+ * stream past).
  */
 final class LiveMonitor
 {
@@ -108,11 +108,9 @@ final class LiveMonitor
     public const SCOPE_EMAIL = 'email';
 
     private function __construct(
-        private readonly ?int $tenantId,
-        /** @var int[]|null Null means every connection in scope. */
+        private readonly int $tenantId,
+        /** @var int[]|null Null means every connection in the workspace. */
         private readonly ?array $connectionIds,
-        private readonly bool $maskContacts,
-        private readonly bool $withTenant,
         private readonly string $scope,
     ) {}
 
@@ -123,7 +121,7 @@ final class LiveMonitor
     }
 
     /**
-     * The tenant dashboard's view: one workspace, and only the inboxes this
+     * One person's view (the MCP get_live tool): one workspace, and only the inboxes this
      * user holds. Owners hold no `connection_user` rows by design, so they are
      * resolved through the role instead — see User::canAccessAllConnections().
      */
@@ -132,25 +130,6 @@ final class LiveMonitor
         return new self(
             tenantId: (int) $user->tenant_id,
             connectionIds: $user->canAccessAllConnections() ? null : $user->accessibleConnectionIds(),
-            maskContacts: false,
-            withTenant: false,
-            scope: $scope,
-        );
-    }
-
-    /**
-     * The Back Office view: every workspace, or one when a tenant is named.
-     * Contact identifiers are masked here — the phone number belongs to
-     * somebody who is a customer of a customer, and operations can act on all
-     * of this without it.
-     */
-    public static function forPlatform(?int $tenantId = null, string $scope = self::SCOPE_ALL): self
-    {
-        return new self(
-            tenantId: $tenantId,
-            connectionIds: null,
-            maskContacts: true,
-            withTenant: true,
             scope: $scope,
         );
     }
@@ -249,10 +228,6 @@ final class LiveMonitor
             'status' => $this->status($row, $incoming),
         ];
 
-        if ($this->withTenant) {
-            $event['tenant_id'] = (int) $row->tenant_id;
-        }
-
         return $event;
     }
 
@@ -319,14 +294,7 @@ final class LiveMonitor
             return null;
         }
 
-        // An unnamed contact is stored under its own external id, which for
-        // WhatsApp is the phone number — mask it like one rather than letting
-        // it through as a "name".
-        if ($name === $row->contact_external_id) {
-            return $this->handle($name);
-        }
-
-        return $this->maskContacts ? self::maskName($name) : $name;
+        return $name;
     }
 
     private function handle(?string $externalId): ?string
@@ -335,46 +303,7 @@ final class LiveMonitor
             return null;
         }
 
-        return $this->maskContacts ? self::maskHandle($externalId) : $externalId;
-    }
-
-    /**
-     * "João Pereira" -> "João P." — enough for an operator to tell two rows
-     * apart and to describe one over the phone, not enough to be a contact
-     * list of another company's customers.
-     */
-    private static function maskName(string $name): string
-    {
-        $parts = preg_split('/\s+/', trim($name)) ?: [];
-
-        if (count($parts) < 2) {
-            return $parts[0] ?? '';
-        }
-
-        return $parts[0].' '.mb_strtoupper(mb_substr(end($parts), 0, 1)).'.';
-    }
-
-    /**
-     * Phone numbers, e-mail addresses and channel-scoped ids all end up here.
-     * The last four characters survive because that is what someone reads back
-     * when correlating with a customer's own report; everything identifying in
-     * front of them does not.
-     */
-    private static function maskHandle(string $handle): string
-    {
-        if (str_contains($handle, '@') && ! str_ends_with($handle, '@g.us')) {
-            [$local, $domain] = explode('@', $handle, 2);
-
-            return mb_substr($local, 0, 1).'•••@'.$domain;
-        }
-
-        $length = mb_strlen($handle);
-
-        if ($length <= 4) {
-            return str_repeat('•', $length);
-        }
-
-        return str_repeat('•', min(6, $length - 4)).mb_substr($handle, -4);
+        return $externalId;
     }
 
     /* -------------------------------------------------------- the activity */
@@ -540,10 +469,6 @@ final class LiveMonitor
             ],
         ];
 
-        if ($this->withTenant) {
-            $entry['tenant_id'] = (int) $row->tenant_id;
-        }
-
         return $entry;
     }
 
@@ -669,24 +594,16 @@ final class LiveMonitor
      * A null is therefore offline, which is the safe direction: a deployment
      * whose frontend has not shipped yet shows an empty roster rather than
      * inventing a staffed one.
-     *
-     * `$onlineOnly` is what makes this usable platform-wide — the Back Office
-     * wants the handful of people currently working across every workspace,
-     * while a supervisor inside one tenant also needs to see who is missing.
      */
-    public function agents(bool $onlineOnly = false, int $limit = 100): array
+    public function agents(int $limit = 100): array
     {
-        return $this->cached('agents.'.(int) $onlineOnly.'.'.$limit, function () use ($onlineOnly, $limit) {
+        return $this->cached('agents.'.$limit, function () use ($limit) {
             $onlineSince = User::onlineSince();
 
             $users = DB::table('users')
-                ->when($this->tenantId, fn ($q) => $q->where('users.tenant_id', $this->tenantId))
-                ->whereNotNull('users.tenant_id')
+                ->where('users.tenant_id', $this->tenantId)
                 // Former team members are not part of anybody's shift.
                 ->whereNull('users.deactivated_at')
-                // Same rule as User::isOnline(): an agent who switched to
-                // Offline is offline here too, even with the dashboard open.
-                ->when($onlineOnly, fn ($q) => $q->where('users.last_seen_at', '>=', $onlineSince)->whereNull('users.offline_since'))
                 ->select(['users.id', 'users.name', 'users.email', 'users.tenant_id', 'users.last_seen_at', 'users.offline_since'])
                 ->orderByDesc('users.last_seen_at')
                 ->limit($limit)
@@ -730,7 +647,7 @@ final class LiveMonitor
                 return [
                     'id' => (int) $user->id,
                     'name' => $user->name,
-                    'email' => $this->withTenant ? null : $user->email,
+                    'email' => $user->email,
                     'tenant_id' => (int) $user->tenant_id,
                     'presence' => match (true) {
                         ! $online => 'offline',
@@ -833,38 +750,6 @@ final class LiveMonitor
             ->all());
     }
 
-    /**
-     * Which workspaces are actually moving right now, busiest first.
-     *
-     * Only the Back Office asks this, and it earns its place twice: it is the
-     * page's tenant filter (a list of every customer would be a list of mostly
-     * silent ones) and it is the answer to "where is the load coming from"
-     * during an incident.
-     */
-    public function activeTenants(int $limit = 12): array
-    {
-        return $this->cached('tenants.'.$limit, fn () => $this->messages()
-            ->where('messages.message_type', '!=', MessageType::Info->value)
-            ->where('messages.created_at', '>=', now()->subMinutes(self::WINDOW_MINUTES))
-            ->selectRaw(
-                'connections.tenant_id as tenant_id,
-                 COUNT(*) as messages,
-                 SUM(CASE WHEN messages.sender_type = ? THEN 1 ELSE 0 END) as inbound',
-                [SenderType::Incoming->value]
-            )
-            ->groupBy('connections.tenant_id')
-            ->orderByDesc('messages')
-            ->limit($limit)
-            ->get()
-            ->map(fn ($row) => [
-                'tenant_id' => (int) $row->tenant_id,
-                'messages' => (int) $row->messages,
-                'inbound' => (int) $row->inbound,
-                'outbound' => (int) $row->messages - (int) $row->inbound,
-            ])
-            ->all());
-    }
-
     /* ------------------------------------------------------------- plumbing */
 
     /**
@@ -878,9 +763,9 @@ final class LiveMonitor
      */
     private function cached(string $bucket, \Closure $resolve): array
     {
-        $scope = ($this->tenantId ?? 'all').':'.(
+        $scope = $this->tenantId.':'.(
             $this->connectionIds === null ? 'all' : md5(implode(',', $this->connectionIds))
-        ).':'.($this->maskContacts ? 'masked' : 'plain').':'.$this->scope;
+        ).':'.$this->scope;
 
         return Cache::remember("live:{$bucket}:{$scope}", self::AGGREGATE_TTL_SECONDS, $resolve);
     }
@@ -952,7 +837,7 @@ final class LiveMonitor
     private function scoped(Builder $query): Builder
     {
         return $query
-            ->when($this->tenantId, fn ($q) => $q->where('connections.tenant_id', $this->tenantId))
+            ->where('connections.tenant_id', $this->tenantId)
             ->when($this->connectionIds !== null, fn ($q) => $q->whereIn('conversations.connection_id', $this->connectionIds ?: [0]))
             ->when($this->scope === self::SCOPE_CHAT, fn ($q) => $q->where('connections.channel', '!=', Channel::Email->value))
             ->when($this->scope === self::SCOPE_EMAIL, fn ($q) => $q->where('connections.channel', Channel::Email->value));
