@@ -15,12 +15,20 @@ use App\Models\Broadcast;
 use App\Models\BroadcastRecipient;
 use App\Models\Contact;
 use App\Models\Conversation;
+use App\Models\GalleryAsset;
 use App\Models\Message;
 use App\Models\User;
 use App\Services\Conversation\ConversationResolver;
 use App\Services\Conversation\OutboundConversationResolver;
 use App\Services\Message\ApiwaySendQueue;
 use App\Services\Email\EmailHtml;
+use App\Services\Email\Ses\CampaignEmailBilling;
+use App\Services\Email\Ses\CampaignHalt;
+use App\Services\Email\Ses\CampaignUnsubscribe;
+use App\Services\Email\Ses\EmailSuppressions;
+use App\Services\Email\Ses\PriceUnavailableException;
+use App\Services\Email\Ses\SesRouting;
+use App\Exceptions\Billing\InsufficientCreditException;
 use App\Services\Message\Handlers\EmailHandler;
 use App\Services\Message\MessageService;
 use App\Services\Messaging\FreeFormWindow;
@@ -49,6 +57,7 @@ class BroadcastSender
         private VariableResolver $variables,
         private MessageService $messages,
         private ConversationResolver $resolver,
+        private CampaignEmailBilling $emailBilling,
     ) {}
 
     public function send(Broadcast $broadcast, BroadcastRecipient $recipient): RecipientStatus
@@ -57,6 +66,15 @@ class BroadcastSender
 
         try {
             return $this->deliver($broadcast, $recipient);
+        } catch (CampaignHalt $halt) {
+            // The campaign's problem, not this person's: put them back in the
+            // pool untouched, so resuming reaches them as if nothing happened.
+            $recipient->forceFill([
+                'status' => RecipientStatus::Pending,
+                'attempts' => max(0, (int) $recipient->attempts - 1),
+            ])->save();
+
+            throw $halt;
         } catch (\Throwable $th) {
             Log::error('BroadcastSender: send failed', [
                 'broadcast_id' => $broadcast->id,
@@ -80,6 +98,17 @@ class BroadcastSender
 
         if ($contact->hasOptedOutOfBroadcasts()) {
             return $this->finish($recipient, RecipientStatus::Skipped, 'Contact opted out of broadcasts');
+        }
+
+        // An address that bounced (for anyone) or unsubscribed / complained
+        // (to this workspace) is skipped before a send is paid for.
+        if ($broadcast->content_type === \App\Enums\Broadcast\ContentType::Email
+            && ($reason = EmailSuppressions::blocks((int) $broadcast->tenant_id, (string) ($recipient->address ?: $contact->external_id))) !== null) {
+            return $this->finish($recipient, RecipientStatus::Skipped, match ($reason) {
+                \App\Models\EmailSuppression::HARD_BOUNCE => 'This address bounced before — the mailbox does not exist',
+                \App\Models\EmailSuppression::COMPLAINT => 'This person marked a previous e-mail as spam',
+                default => 'This person unsubscribed from e-mail campaigns',
+            });
         }
 
         // A group chat is not a person; a campaign addressed at one would blast
@@ -123,9 +152,18 @@ class BroadcastSender
             );
         }
 
+        $billing = null;
+        $attachmentBytes = 0;
+
         try {
+            $attachmentBytes = $this->attachmentBytes($broadcast);
+            $billing = $this->reserveEmail($broadcast, $attachmentBytes);
             $message = $this->dispatchMessage($broadcast, $conversation, $recipient);
         } catch (\Throwable $th) {
+            if ($billing !== null) {
+                $this->emailBilling->release($broadcast->tenant, $billing, $attachmentBytes);
+            }
+
             // Never leave an empty thread behind for a send that never landed —
             // at campaign scale that is thousands of blank conversations.
             if ($resolved->wasCreated) {
@@ -133,6 +171,13 @@ class BroadcastSender
             }
 
             throw $th;
+        }
+
+        if ($billing !== null) {
+            $recipient->forceFill([
+                'billing' => $billing,
+                'provider_message_id' => $message?->meta['email']['ses_message_id'] ?? null,
+            ]);
         }
 
         $message?->update(['sent_by_user_id' => $broadcast->created_by]);
@@ -276,6 +321,49 @@ class BroadcastSender
         return $contact;
     }
 
+    /**
+     * Take this e-mail out of the plan's allowance or the balance, when the
+     * campaign goes through Amazon SES. Null on every other road — SMTP costs
+     * the platform nothing.
+     */
+    private function reserveEmail(Broadcast $broadcast, int $attachmentBytes): ?string
+    {
+        if ($broadcast->delivery_route !== SesRouting::SES) {
+            return null;
+        }
+
+        try {
+            return $this->emailBilling->reserve($broadcast->tenant, (int) $broadcast->id, $attachmentBytes);
+        } catch (InsufficientCreditException) {
+            throw CampaignHalt::insufficientCredit();
+        } catch (PriceUnavailableException) {
+            throw CampaignHalt::priceUnavailable();
+        }
+    }
+
+    /**
+     * The size of the Gallery files every e-mail of this campaign carries —
+     * what AWS bills per GB on top of the e-mail itself. Zero off the SES
+     * road, where attachments cost the platform nothing.
+     */
+    private function attachmentBytes(Broadcast $broadcast): int
+    {
+        if ($broadcast->delivery_route !== SesRouting::SES) {
+            return 0;
+        }
+
+        $ids = array_values(array_filter((array) ($broadcast->payload['gallery_attachments'] ?? []), 'is_numeric'));
+
+        if ($ids === []) {
+            return 0;
+        }
+
+        return (int) GalleryAsset::query()
+            ->forTenant((int) $broadcast->tenant_id)
+            ->whereIn('id', array_map('intval', $ids))
+            ->sum('size_bytes');
+    }
+
     /** Hand the personalised payload to the channel's own send path. */
     private function dispatchMessage(Broadcast $broadcast, Conversation $conversation, BroadcastRecipient $recipient): ?Message
     {
@@ -307,6 +395,13 @@ class BroadcastSender
                 htmlFormat: ($broadcast->payload['html_format'] ?? null) === EmailHtml::FORMAT_HTML
                     ? EmailHtml::FORMAT_HTML
                     : EmailHtml::FORMAT_EDITOR,
+                // Every campaign e-mail carries the unsubscribe link, on both
+                // roads; only the SES one is tracked and billed.
+                campaign: CampaignUnsubscribe::forRecipient(
+                    $broadcast,
+                    $recipient,
+                    viaSes: $broadcast->delivery_route === SesRouting::SES,
+                ),
             ),
         };
     }

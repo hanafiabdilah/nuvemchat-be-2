@@ -241,6 +241,15 @@ Schedule::command('numbers:sync')
     ->hourlyAt(35)
     ->onFailure(fn () => logger()->error('Virtual number sync failed'));
 
+// --- Amazon SES (e-mail campaigns) --------------------------------------
+
+// SES's verdict on sender domains still waiting for their DKIM records, plus a
+// daily re-check of verified ones (a removed record unverifies a domain).
+Schedule::command('email-domains:sync')
+    ->hourlyAt(25)
+    ->withoutOverlapping(30)
+    ->onFailure(fn () => logger()->error('E-mail sender domain sync failed'));
+
 // --- Feed Spark ----------------------------------------------------------
 
 // Credit debited from a workspace's balance and sent to Feed Spark, still

@@ -56,6 +56,7 @@ class AdminHealthController extends Controller
                 $this->productionSettings(),
                 $this->platformUrl(),
                 $this->mobilePush(),
+                $this->amazonSes(),
                 $this->metaAdAccounts(),
                 $this->cnpjaQuota(),
             ],
@@ -718,6 +719,51 @@ class AdminHealthController extends Controller
      * sends that are failing for a reason a retry will not change (wrong
      * Firebase project, revoked key).
      */
+    /**
+     * The platform's Amazon SES account: still allowed to send, and the
+     * workspaces paused for their bounce or complaint rate. Quiet green while
+     * SES is not switched on — campaigns then go through SMTP as always.
+     */
+    private function amazonSes(): array
+    {
+        if (! \App\Services\Email\Ses\SesConfig::isActive()) {
+            return $this->check('ses:account', 'Integrations', 'Amazon SES', 'ok', 'Off',
+                'Not switched on. E-mail campaigns go through each mailbox\'s own SMTP.');
+        }
+
+        $state = app(\App\Services\Email\Ses\SesAccountState::class)->get();
+        $paused = \App\Models\Tenant::query()->whereNotNull('email_sending_paused_at')->count();
+        $meta = ['state' => $state, 'paused_workspaces' => $paused];
+
+        if ($state === null) {
+            return $this->check('ses:account', 'Integrations', 'Amazon SES', 'warn', 'Unreadable',
+                'The account state could not be read. Campaigns still send; check the key in Integrations → Amazon SES.', $meta);
+        }
+
+        if (! $state['sending_enabled'] || ! in_array($state['enforcement_status'], [null, 'HEALTHY'], true)) {
+            return $this->check('ses:account', 'Integrations', 'Amazon SES', 'down', (string) ($state['enforcement_status'] ?? 'Sending off'),
+                'AWS has paused or put the account under review. Every SES campaign is stopped until it is resolved in the AWS console.', $meta);
+        }
+
+        if (! $state['production_access']) {
+            return $this->check('ses:account', 'Integrations', 'Amazon SES', 'warn', 'Sandbox',
+                'Still in the SES sandbox: it only sends to verified addresses. Request production access in the AWS console.', $meta);
+        }
+
+        $used = $state['max_24_hour_send'] > 0 ? $state['sent_last_24_hours'] / $state['max_24_hour_send'] : 0;
+
+        if ($paused > 0 || $used >= 0.8) {
+            return $this->check('ses:account', 'Integrations', 'Amazon SES', 'warn',
+                $paused > 0 ? "{$paused} paused" : sprintf('%d%% of quota', $used * 100),
+                $paused > 0
+                    ? "{$paused} workspace(s) paused for their bounce or complaint rate — see Integrations → Amazon SES."
+                    : 'More than 80% of the 24-hour sending quota is used. Ask AWS for a higher quota before campaigns start waiting.', $meta);
+        }
+
+        return $this->check('ses:account', 'Integrations', 'Amazon SES', 'ok', sprintf('%d%% of quota', $used * 100),
+            'Sending normally.', $meta);
+    }
+
     private function mobilePush(): array
     {
         $devices = DeviceToken::query()->count();

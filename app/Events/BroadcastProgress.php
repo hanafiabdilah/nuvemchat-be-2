@@ -68,6 +68,14 @@ class BroadcastProgress implements ShouldBroadcast
             'started_at' => $this->broadcast->started_at?->toIso8601String(),
             'finished_at' => $this->broadcast->finished_at?->toIso8601String(),
             'error' => $this->broadcast->error,
+            'email_stats' => $this->broadcast->content_type === \App\Enums\Broadcast\ContentType::Email ? [
+                'delivered' => (int) $this->broadcast->delivered_count,
+                'opened' => (int) $this->broadcast->opened_count,
+                'clicked' => (int) $this->broadcast->clicked_count,
+                'bounced' => (int) $this->broadcast->bounced_count,
+                'complained' => (int) $this->broadcast->complained_count,
+                'unsubscribed' => (int) $this->broadcast->unsubscribed_count,
+            ] : null,
         ];
     }
 }

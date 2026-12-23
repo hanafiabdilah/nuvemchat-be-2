@@ -40,6 +40,8 @@ class Broadcast extends Model
         'finished_at',
         'last_tick_at',
         'error',
+        // ses | smtp, for e-mail campaigns — see SesRouting.
+        'delivery_route',
     ];
 
     /**

@@ -43,6 +43,17 @@ enum Quota: string
      */
     case GalleryStorageGb = 'gallery_storage_gb';
 
+    /**
+     * E-mails a month the plan includes on campaigns sent through Amazon SES.
+     *
+     * ⚠️ Absent means ZERO, not unlimited — same reading as the two above.
+     * Every one of these e-mails is paid to AWS by the platform; a plan that
+     * has not said how many it includes has not included any. Past the
+     * allowance the workspace still sends, paid from the prepaid balance in
+     * blocks (CampaignEmailBilling).
+     */
+    case IncludedCampaignEmails = 'included_campaign_emails';
+
     /** @return list<string> */
     public static function values(): array
     {
@@ -57,6 +68,7 @@ enum Quota: string
             self::MaxAgents => 'Agents',
             self::IncludedTrainedAgents => 'Included trained agents',
             self::GalleryStorageGb => 'Gallery storage (GB)',
+            self::IncludedCampaignEmails => 'Campaign e-mails per month',
         };
     }
 
@@ -68,6 +80,7 @@ enum Quota: string
             self::MaxAgents => 'User seats in the workspace.',
             self::IncludedTrainedAgents => 'Pre-trained catalog agents the plan may hire at no extra cost.',
             self::GalleryStorageGb => 'Media library space included with the plan. Absent or 0 means none — the tenant can still rent space per GB.',
+            self::IncludedCampaignEmails => 'E-mails sent through Amazon SES the plan includes each month, free. Absent or 0 means none — the workspace pays from its balance, per block of 1,000.',
         };
     }
 
@@ -80,6 +93,7 @@ enum Quota: string
             self::MaxAgents => 'On inviting a new agent.',
             self::IncludedTrainedAgents => 'On hiring from the catalog; past the limit the agent is a one-off purchase.',
             self::GalleryStorageGb => 'On uploading to the gallery. Over the limit the library goes read-only — nothing is ever deleted.',
+            self::IncludedCampaignEmails => 'On each campaign e-mail sent through Amazon SES. Past the allowance it is charged to the balance; with no balance the campaign pauses.',
         };
     }
 }

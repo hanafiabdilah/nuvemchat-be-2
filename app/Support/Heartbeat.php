@@ -52,6 +52,7 @@ class Heartbeat
         'apiway:sync-send-queue' => ['API Way send queue', 300, 'Follows WhatsApp messages API Way held in its send queue. Without it they read "in queue" forever, even after they went out or failed.'],
         'numbers:renew' => ['Virtual number renewal', 90000, 'Charges rented numbers and cancels unpaid ones before API Way bills us again.'],
         'numbers:sync' => ['Virtual number sync', 7200, 'Refreshes renewal dates and finds numbers we pay for that nobody owns.'],
+        'email-domains:sync' => ['E-mail sender domains', 7200, 'Reads Amazon SES\'s verdict on sender domains. Without it a domain the customer already set up never turns verified, and its campaigns keep going through SMTP.'],
         'emails:fetch' => ['Email inbox sync', 900, 'IMAP polling. Without it, e-mail conversations stop arriving.'],
         'gallery:renew' => ['Gallery storage renewal', 90000, 'Charges rented library space. Silently free storage if it stops.'],
         'calls:sweep' => ['WhatsApp call sweep', 180, 'Ends calls whose webhook or answering browser went silent. Without it an agent can stay "on a call" forever and is never rung again.'],

@@ -7,6 +7,7 @@ use App\Http\Controllers\Webhook\FacebookController;
 use App\Http\Controllers\Webhook\InstagramController;
 use App\Http\Controllers\Webhook\IntegrationWebhookController;
 use App\Http\Controllers\Webhook\PaymentServiceWebhookController;
+use App\Http\Controllers\Webhook\SesController;
 use App\Http\Controllers\Webhook\TikTokController;
 use App\Http\Controllers\Webhook\WhatsAppController;
 use Illuminate\Support\Facades\Route;
@@ -88,3 +89,14 @@ Route::post('/webhook/integrations/{provider}/{token}', [IntegrationWebhookContr
     ->where('token', '[A-Za-z0-9]+')
     ->middleware('throttle:webhook-inbound')
     ->name('webhook.integrations');
+
+/**
+ * Amazon SES events (delivered, opened, clicked, bounced, complained) for
+ * e-mail campaigns, published by the platform's SNS topic.
+ *
+ * Not throttled per IP, unlike the other inbound webhooks: SNS delivers every
+ * workspace's events from a handful of AWS addresses, and one large campaign
+ * produces thousands of opens in minutes — an IP budget would drop exactly
+ * those. The SNS signature and the topic check are the guard (SesController).
+ */
+Route::post('/webhook/ses', [SesController::class, 'handle'])->name('webhook.ses');

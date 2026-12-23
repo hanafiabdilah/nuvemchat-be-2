@@ -13,6 +13,7 @@ use App\Events\MessageReceived;
 use App\Models\Connection;
 use App\Models\Contact;
 use App\Models\Conversation;
+use App\Models\BroadcastRecipient;
 use App\Models\Message;
 use App\Services\Media\MediaFilename;
 use App\Services\Media\MediaStorage;
@@ -390,19 +391,55 @@ class EmailInboxSynchronizer
             return null;
         }
 
+        $openOnThisConnection = function ($query) use ($connection) {
+            $query->where('connection_id', $connection->id)
+                ->whereIn('status', [
+                    ConversationStatus::Active,
+                    ConversationStatus::Pending,
+                    ConversationStatus::AiHandling,
+                ]);
+        };
+
         $message = Message::whereIn('external_id', $messageIds)
-            ->whereHas('conversation', function ($query) use ($connection) {
-                $query->where('connection_id', $connection->id)
-                    ->whereIn('status', [
-                        ConversationStatus::Active,
-                        ConversationStatus::Pending,
-                        ConversationStatus::AiHandling,
-                    ]);
-            })
+            ->whereHas('conversation', $openOnThisConnection)
             ->latest('id')
             ->first();
 
+        // A campaign e-mail sent through Amazon SES may have left with SES's
+        // own Message-ID (<id>@<region>.amazonses.com) instead of ours, and
+        // the reply quotes that one. The id is on the campaign recipient row.
+        if (! $message && ($sesIds = $this->sesMessageIds($messageIds)) !== []) {
+            $messageIdsFromSes = BroadcastRecipient::query()
+                ->whereIn('provider_message_id', $sesIds)
+                ->whereNotNull('message_id')
+                ->pluck('message_id');
+
+            $message = Message::whereIn('id', $messageIdsFromSes)
+                ->whereHas('conversation', $openOnThisConnection)
+                ->latest('id')
+                ->first();
+        }
+
         return $message?->conversation;
+    }
+
+    /**
+     * @param  list<string>  $messageIds
+     * @return list<string>
+     */
+    private function sesMessageIds(array $messageIds): array
+    {
+        $ids = [];
+
+        foreach ($messageIds as $id) {
+            $id = trim((string) $id, '<> ');
+
+            if (preg_match('/^([^@]+)@([a-z0-9-]+\.)?(email\.)?amazonses\.com$/i', $id, $m) === 1) {
+                $ids[] = $m[1];
+            }
+        }
+
+        return $ids;
     }
 
     private function findOrCreateConversationBySubject(

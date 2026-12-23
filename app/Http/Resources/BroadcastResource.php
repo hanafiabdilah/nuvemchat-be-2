@@ -44,6 +44,19 @@ class BroadcastResource extends JsonResource
             // polled response with a pushed one never shows two different
             // numbers for the same moment.
             'pending' => max(0, $total - $sent - $failed - $skipped),
+            // E-mail campaigns: `ses` (Amazon SES, tracked) or `smtp` (the
+            // mailbox's own server, untracked). Null on every other channel.
+            'delivery_route' => $this->delivery_route,
+            // What happened after the e-mails left. Only SES reports these;
+            // `unsubscribed` comes from our own link and counts on both roads.
+            'email_stats' => $this->content_type === \App\Enums\Broadcast\ContentType::Email ? [
+                'delivered' => (int) $this->delivered_count,
+                'opened' => (int) $this->opened_count,
+                'clicked' => (int) $this->clicked_count,
+                'bounced' => (int) $this->bounced_count,
+                'complained' => (int) $this->complained_count,
+                'unsubscribed' => (int) $this->unsubscribed_count,
+            ] : null,
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];

@@ -118,6 +118,23 @@ Route::middleware('platform.only')->group(function () {
         ->middleware('signed')
         ->name('flow-invoices.document');
 
+    /**
+     * The unsubscribe link in every campaign e-mail (CampaignUnsubscribe).
+     * Signed — the signature names one recipient row, so nobody can
+     * unsubscribe someone else. GET only shows the button (mail scanners open
+     * links on their own); POST unsubscribes, from the button or from the mail
+     * client's one-click. CSRF-exempt in bootstrap/app.php: Gmail's POST
+     * carries no token.
+     */
+    Route::get('/unsubscribe/{recipient}', [\App\Http\Controllers\Email\UnsubscribeController::class, 'show'])
+        ->whereNumber('recipient')
+        ->middleware(['signed', 'throttle:60,1'])
+        ->name('email.unsubscribe');
+    Route::post('/unsubscribe/{recipient}', [\App\Http\Controllers\Email\UnsubscribeController::class, 'store'])
+        ->whereNumber('recipient')
+        ->middleware(['signed', 'throttle:60,1'])
+        ->name('email.unsubscribe.store');
+
     require __DIR__.'/webhook.php';
 
 });

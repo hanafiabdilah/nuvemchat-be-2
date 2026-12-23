@@ -35,6 +35,8 @@ const PLATFORM_ONLY_PREFIXES = [
     '.well-known/',
     // Affiliate links, shared in posts and bios outside the platform.
     'r/',
+    // Unsubscribe links in campaign e-mails, kept in mailboxes for years.
+    'unsubscribe/',
 ];
 
 function registerCountryDomain(): void

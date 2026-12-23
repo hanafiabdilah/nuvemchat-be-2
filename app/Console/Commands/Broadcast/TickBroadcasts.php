@@ -52,6 +52,21 @@ class TickBroadcasts extends Command
             ->where('scheduled_at', '<=', now())
             ->get()
             ->each(function (Broadcast $broadcast) use ($broadcasts) {
+                // A missing domain verification is fixable: the campaign waits
+                // paused, with the reason, instead of failing for good.
+                $connection = $broadcast->connection()->first();
+                $problem = $broadcast->content_type === \App\Enums\Broadcast\ContentType::Email && $connection
+                    ? \App\Services\Email\Ses\SesRouting::campaignProblem($connection)
+                    : null;
+
+                if ($problem !== null) {
+                    $broadcast->update(['status' => Status::Paused, 'error' => $problem]);
+                    broadcast(new \App\Events\BroadcastProgress($broadcast));
+                    $this->warn("Scheduled campaign #{$broadcast->id} paused: {$problem}");
+
+                    return;
+                }
+
                 try {
                     $broadcasts->start($broadcast);
                     $this->info("Started scheduled campaign #{$broadcast->id}");

@@ -19,6 +19,7 @@ use App\Services\Broadcast\BroadcastService;
 use App\Services\Crm\CrmBulk;
 use App\Services\Crm\CustomerFilter;
 use App\Services\Email\EmailHtml;
+use App\Services\Email\Ses\SesRouting;
 use App\Services\Message\Handlers\EmailHandler;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
@@ -640,6 +641,10 @@ class BroadcastController extends Controller
             throw ValidationException::withMessages([
                 'content_type' => 'E-mail campaigns run on an e-mail connection, and an e-mail connection sends nothing else.',
             ]);
+        }
+
+        if ($contentType === ContentType::Email && ($problem = SesRouting::campaignProblem($connection)) !== null) {
+            throw ValidationException::withMessages(['connection_id' => $problem]);
         }
 
         $max = $channel->broadcastMaxRatePerMinute();

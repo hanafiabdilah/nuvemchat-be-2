@@ -29,6 +29,7 @@ use Symfony\Component\Mailer\Transport\TransportInterface;
 use Symfony\Component\Mime\Email;
 use Symfony\Component\Mime\RawMessage;
 use Tests\Support\BroadcastFixtures;
+use Tests\Support\SesFixtures;
 
 /*
  * E-mail written in the dashboard's rich editor: sent as HTML with a text part
@@ -235,6 +236,8 @@ test('e-mailing a customer selection starts a campaign to those with an address,
     Queue::fake();
     $user = BroadcastFixtures::user(['broadcasts.view', 'broadcasts.create', 'broadcasts.send', 'customers.view']);
     $connection = htmlComposeMailbox($user);
+    // Campaigns only leave through SES, from a verified domain.
+    SesFixtures::ready($user->tenant_id);
 
     $maya = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Maya & <Co>', 'email' => 'maya@example.com']);
     $rudi = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Rudi', 'email' => 'RUDI@example.com']);
@@ -257,7 +260,7 @@ test('e-mailing a customer selection starts a campaign to those with an address,
     Queue::assertPushed(RunBroadcastJob::class);
 
     // Deliver Maya's mail: the name lands escaped in the HTML.
-    $transport = htmlComposeTransport();
+    $transport = SesFixtures::mailer();
     $recipient = BroadcastRecipient::where('broadcast_id', $broadcast->id)->where('address', 'maya@example.com')->firstOrFail();
     app(BroadcastSender::class)->send($broadcast, $recipient);
 
@@ -274,6 +277,8 @@ test('a selection with no address at all is refused before a campaign exists', f
     Queue::fake();
     $user = BroadcastFixtures::user(['broadcasts.create', 'broadcasts.send', 'customers.view']);
     $connection = htmlComposeMailbox($user);
+    // Campaigns only leave through SES, from a verified domain.
+    SesFixtures::ready($user->tenant_id);
     $phoneOnly = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Só Telefone', 'phone' => '5511999990000']);
 
     $this->actingAs($user)->postJson('/api/broadcasts/customers', [
@@ -289,6 +294,8 @@ test('a selection with no address at all is refused before a campaign exists', f
 test('an e-mail campaign drafted with HTML stores the text part derived from it', function () {
     $user = BroadcastFixtures::user();
     $connection = htmlComposeMailbox($user);
+    // Campaigns only leave through SES, from a verified domain.
+    SesFixtures::ready($user->tenant_id);
 
     $response = $this->actingAs($user)->postJson('/api/broadcasts', [
         'name' => 'Novidades',
@@ -418,6 +425,8 @@ test('a template, a campaign and the preview keep the HTML format', function () 
     Queue::fake();
     $user = BroadcastFixtures::user(['broadcasts.view', 'broadcasts.create', 'broadcasts.send', 'customers.view']);
     $connection = htmlComposeMailbox($user);
+    // Campaigns only leave through SES, from a verified domain.
+    SesFixtures::ready($user->tenant_id);
 
     $template = $this->actingAs($user)->postJson('/api/email/templates', [
         'name' => 'Oferta', 'html' => DESIGNED_EMAIL, 'format' => 'html', 'scope' => 'personal',
@@ -442,7 +451,7 @@ test('a template, a campaign and the preview keep the HTML format', function () 
     $broadcast = Broadcast::findOrFail($response->json('data.id'));
     expect($broadcast->payload['html_format'])->toBe('html');
 
-    $transport = htmlComposeTransport();
+    $transport = SesFixtures::mailer();
     $recipient = BroadcastRecipient::where('broadcast_id', $broadcast->id)->firstOrFail();
     app(BroadcastSender::class)->send($broadcast, $recipient);
 

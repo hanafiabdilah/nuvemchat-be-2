@@ -56,6 +56,12 @@ enum CreditTransactionType: string
     /** A Back Office correction, either direction. */
     case Adjustment = 'adjustment';
 
+    /**
+     * A block of campaign e-mails sent through Amazon SES, bought from the
+     * balance once the plan's monthly allowance is used up.
+     */
+    case EmailSend = 'email_send';
+
     public function label(): string
     {
         return match ($this) {
@@ -68,6 +74,7 @@ enum CreditTransactionType: string
             self::TopupBonus => 'Bônus de cupom',
             self::Refund => 'Estorno',
             self::Adjustment => 'Ajuste manual',
+            self::EmailSend => 'Envio de e-mails',
         };
     }
 

@@ -34,6 +34,13 @@ class Tenant extends Model
         'crm_lead_scoring' => 'array',
         // "Set up later" in the first-run guide — see OnboardingState.
         'onboarding_skipped_at' => 'datetime',
+        // Campaign e-mail through Amazon SES (not fillable — the platform
+        // writes these, never a request body).
+        'email_sending_paused_at' => 'datetime',
+        'email_prepaid_remaining' => 'integer',
+        'email_blocks_bought' => 'integer',
+        'email_attachment_bytes_remaining' => 'integer',
+        'email_data_blocks_bought' => 'integer',
         // The affiliator whose link this workspace signed up through. Written
         // once, at signup, never from a request body (not fillable).
         'referred_at' => 'datetime',
@@ -320,6 +327,11 @@ class Tenant extends Model
     }
 
     /** External apps (payment gateways, pixels) this workspace connected. */
+    public function emailSendingDomains()
+    {
+        return $this->hasMany(EmailSendingDomain::class);
+    }
+
     public function integrations()
     {
         return $this->hasMany(Integration::class);

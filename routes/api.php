@@ -936,6 +936,21 @@ Route::middleware(['auth:sanctum', 'throttle:dashboard', 'whatsapp.verified', 'o
             Route::post('/broadcasts/{id}/resume', [BroadcastController::class, 'resume'])->middleware('permission:broadcasts.send');
             Route::post('/broadcasts/{id}/cancel', [BroadcastController::class, 'cancel'])->middleware('permission:broadcasts.send');
             Route::post('/broadcasts/{id}/retry-failed', [BroadcastController::class, 'retryFailed'])->middleware('permission:broadcasts.send');
+
+            // E-mail campaigns through Amazon SES: the workspace's sender
+            // domains, and what its campaign e-mails cost (plan allowance,
+            // then the balance). The summary is read by the campaign wizard
+            // too, so either permission opens it.
+            Route::get('/email-sending', [\App\Http\Controllers\Api\Email\EmailSendingController::class, 'summary'])
+                ->middleware('permission:broadcasts.view|email-domains.manage');
+            Route::post('/email-sending/domains', [\App\Http\Controllers\Api\Email\EmailSendingController::class, 'store'])
+                ->middleware(['permission:email-domains.manage', 'throttle:20,1,email-domains']);
+            Route::post('/email-sending/domains/{id}/refresh', [\App\Http\Controllers\Api\Email\EmailSendingController::class, 'refresh'])
+                ->whereNumber('id')
+                ->middleware(['permission:email-domains.manage', 'throttle:30,1,email-domains-refresh']);
+            Route::delete('/email-sending/domains/{id}', [\App\Http\Controllers\Api\Email\EmailSendingController::class, 'destroy'])
+                ->whereNumber('id')
+                ->middleware('permission:email-domains.manage');
         });
 
         // Instagram publishing. Two id spaces meet here and are kept apart by
@@ -1586,6 +1601,14 @@ Route::prefix('admin')->middleware('platform.only')->group(function () {
             Route::get('/feed-spark/test', [AdminFeedSparkController::class, 'test']);
             // Prospecting: proves the CNPJá key works.
             Route::get('/prospecting/test', [AdminProspectingController::class, 'test']);
+
+            // Amazon SES: the platform account e-mail campaigns go out
+            // through, its price, and workspaces paused for their reputation.
+            Route::get('/ses', [\App\Http\Controllers\Api\Admin\AdminSesController::class, 'show']);
+            Route::put('/ses', [\App\Http\Controllers\Api\Admin\AdminSesController::class, 'update']);
+            Route::get('/ses/test', [\App\Http\Controllers\Api\Admin\AdminSesController::class, 'test']);
+            Route::post('/ses/events', [\App\Http\Controllers\Api\Admin\AdminSesController::class, 'setUpEvents']);
+            Route::post('/ses/paused/{tenant}/lift', [\App\Http\Controllers\Api\Admin\AdminSesController::class, 'liftPause']);
 
             // WhatsApp message logs + issued OTPs (monitoring).
             Route::get('/whatsapp-logs', [AdminWhatsappLogController::class, 'index']);

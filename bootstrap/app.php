@@ -107,6 +107,9 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->validateCsrfTokens([
             '/webhook/*',
+            // Campaign e-mail one-click unsubscribe (RFC 8058): the mail
+            // client's POST carries no token. The signed URL is the guard.
+            '/unsubscribe/*',
             '/oauth/instagram/deauthorize',
             '/oauth/instagram/data-deletion',
             '/oauth/facebook/deauthorize',

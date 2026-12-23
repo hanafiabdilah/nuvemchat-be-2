@@ -8,6 +8,9 @@ use App\Events\BroadcastProgress;
 use App\Models\Broadcast;
 use App\Models\BroadcastRecipient;
 use App\Services\Broadcast\BroadcastSender;
+use App\Services\Email\Ses\CampaignHalt;
+use App\Services\Email\Ses\SesCampaignGuard;
+use App\Services\Email\Ses\SesRouting;
 use App\Services\Message\Apiway\ApiwaySendHttp;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -67,6 +70,18 @@ class RunBroadcastJob implements ShouldQueue
             return;
         }
 
+        // An e-mail campaign stops as a whole when the road itself is closed
+        // (workspace paused for its bounce rate, domain no longer verified) —
+        // every recipient after this one would fail the same way. One that is
+        // not on SES at all (started over SMTP before campaigns were SES-only)
+        // stops too: SMTP is no longer a road for campaigns.
+        if ($broadcast->content_type === \App\Enums\Broadcast\ContentType::Email
+            && ($halt = $broadcast->delivery_route === SesRouting::SES ? SesCampaignGuard::check($broadcast) : CampaignHalt::routeUnavailable()) !== null) {
+            $this->halt($broadcast, $halt);
+
+            return;
+        }
+
         $batch = $this->claimBatch($broadcast);
 
         if ($batch->isEmpty()) {
@@ -75,13 +90,19 @@ class RunBroadcastJob implements ShouldQueue
             return;
         }
 
-        $this->sendBatch($sender, $broadcast, $batch);
+        $halt = $this->sendBatch($sender, $broadcast, $batch);
 
         // Re-read: a pause or cancel may have landed while the batch was in
         // flight, and the counters were just written from under this instance.
         $broadcast->refresh();
 
         broadcast(new BroadcastProgress($broadcast));
+
+        if ($halt !== null) {
+            $this->halt($broadcast, $halt);
+
+            return;
+        }
 
         if (! $broadcast->status->isActive()) {
             return;
@@ -129,9 +150,13 @@ class RunBroadcastJob implements ShouldQueue
         });
     }
 
-    /** @param  Collection<int, BroadcastRecipient>  $batch */
-    private function sendBatch(BroadcastSender $sender, Broadcast $broadcast, Collection $batch): void
+    /**
+     * @param  Collection<int, BroadcastRecipient>  $batch
+     * @return CampaignHalt|null  set when the campaign as a whole had to stop mid-batch
+     */
+    private function sendBatch(BroadcastSender $sender, Broadcast $broadcast, Collection $batch): ?CampaignHalt
     {
+        $halt = null;
         $channel = $broadcast->getRelationValue('connection')->channel;
         $tally = [
             RecipientStatus::Sent->value => 0,
@@ -157,7 +182,17 @@ class RunBroadcastJob implements ShouldQueue
                 usleep(random_int(500_000, 2_500_000));
             }
 
-            $status = $sender->send($broadcast, $recipient);
+            try {
+                $status = $sender->send($broadcast, $recipient);
+            } catch (CampaignHalt $e) {
+                // The sender already put this recipient back; the rest of the
+                // batch goes back with them.
+                $this->returnToPool($batch->slice($index + 1));
+                $halt = $e;
+
+                break;
+            }
+
             $tally[$status->value] = ($tally[$status->value] ?? 0) + 1;
         }
 
@@ -170,6 +205,48 @@ class RunBroadcastJob implements ShouldQueue
             'last_tick_at' => now(),
             'updated_at' => now(),
         ]);
+
+        // A passing hold (SES's daily quota) is over once e-mails flow again.
+        if ($tally[RecipientStatus::Sent->value] > 0) {
+            Broadcast::whereKey($broadcast->id)
+                ->where('error', CampaignHalt::dailyQuota()->reason)
+                ->update(['error' => null]);
+        }
+
+        return $halt;
+    }
+
+    /**
+     * Stop for a reason that belongs to the campaign, not to a recipient.
+     * Paused (balance, reputation, domain): the person fixes it and resumes.
+     * Held (SES quota or rate): the pump comes back on its own.
+     */
+    private function halt(Broadcast $broadcast, CampaignHalt $halt): void
+    {
+        if ($halt->pause) {
+            Log::warning('RunBroadcastJob: campaign paused', [
+                'broadcast_id' => $broadcast->id,
+                'reason' => $halt->reason,
+            ]);
+
+            $broadcast->update([
+                'status' => Status::Paused,
+                'error' => $halt->reason,
+                'last_tick_at' => now(),
+            ]);
+
+            broadcast(new BroadcastProgress($broadcast));
+
+            return;
+        }
+
+        // A few seconds of rate limit is not worth a line on the page.
+        if ($halt->retryAfterSeconds > 60) {
+            $broadcast->update(['error' => $halt->reason, 'last_tick_at' => now()]);
+            broadcast(new BroadcastProgress($broadcast));
+        }
+
+        self::dispatch($broadcast->id)->delay(now()->addSeconds($halt->retryAfterSeconds));
     }
 
     /** @param  Collection<int, BroadcastRecipient>  $recipients  Claimed by this batch and never tried. */

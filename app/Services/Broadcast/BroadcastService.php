@@ -3,6 +3,7 @@
 namespace App\Services\Broadcast;
 
 use App\Enums\Broadcast\AddressType;
+use App\Enums\Broadcast\ContentType;
 use App\Enums\Broadcast\RecipientStatus;
 use App\Enums\Broadcast\Source;
 use App\Enums\Broadcast\Status;
@@ -15,6 +16,7 @@ use App\Models\Contact;
 use App\Models\Conversation;
 use App\Models\Tag;
 use App\Models\User;
+use App\Services\Email\Ses\SesRouting;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -195,6 +197,20 @@ class BroadcastService
             throw ValidationException::withMessages([
                 'recipients' => 'There is nobody left to send to.',
             ]);
+        }
+
+        // E-mail campaigns go out through Amazon SES and nothing else (see
+        // SesRouting): no verified domain, no campaign — whether this is the
+        // first start, a resume, or the scheduler's.
+        if ($broadcast->content_type === ContentType::Email) {
+            $connection = $broadcast->getRelationValue('connection') ?? $broadcast->connection()->first();
+            $problem = $connection ? SesRouting::campaignProblem($connection) : 'The connection this campaign sends from no longer exists';
+
+            if ($problem !== null) {
+                throw ValidationException::withMessages(['connection_id' => $problem]);
+            }
+
+            $broadcast->delivery_route = SesRouting::SES;
         }
 
         $broadcast->update([

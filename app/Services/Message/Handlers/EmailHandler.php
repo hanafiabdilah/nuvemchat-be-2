@@ -12,6 +12,8 @@ use App\Services\Broadcast\VariableResolver;
 use App\Services\Email\EmailHtml;
 use App\Services\Email\EmailInboxClientFactory;
 use App\Services\Email\EmailSmtpTransportFactory;
+use App\Services\Email\Ses\CampaignEmail;
+use App\Services\Email\Ses\SesMailer;
 use App\Services\Media\MediaFilename;
 use App\Services\Media\MediaStorage;
 use App\Services\Message\Contracts\MarksMessagesAsRead;
@@ -148,7 +150,7 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
      * @param array<int, UploadedFile> $attachments
      * @param array<int, int|string> $galleryAttachmentIds
      */
-    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = [], ?string $html = null, array $galleryAttachmentIds = [], string $htmlFormat = EmailHtml::FORMAT_EDITOR): Message
+    public function sendNewEmail(Conversation $conversation, string $subject, string $body, array $attachments = [], ?string $html = null, array $galleryAttachmentIds = [], string $htmlFormat = EmailHtml::FORMAT_EDITOR, ?CampaignEmail $campaign = null): Message
     {
         $connection = $conversation->connection;
         $credentials = $this->credentials($connection->credentials ?? []);
@@ -159,6 +161,9 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
 
         $html = is_string($html) ? EmailHtml::clean(VariableResolver::fill($html, $personName, $recipient, html: true), $htmlFormat) : null;
         $newText = $html !== null ? EmailHtml::toText($html) : trim(VariableResolver::fill($body, $personName, $recipient));
+        // What leaves the mail carries the unsubscribe footer; what the inbox
+        // keeps (body, html_path) is the message as it was written.
+        $sentText = $campaign ? $newText.$campaign->textFooter() : $newText;
         $subject = trim(VariableResolver::fill($subject, $personName, $recipient));
         if ($subject === '') {
             $subject = '(no subject)';
@@ -169,19 +174,37 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             ->from(new Address($credentials['email'], $connection->name ?: $credentials['email']))
             ->to(new Address($recipient, $conversation->contact?->name ?: ''))
             ->subject($subject)
-            ->text($newText);
+            ->text($sentText);
 
         if ($html !== null) {
-            $email->html(EmailHtml::outgoing($html, $htmlFormat));
+            $email->html(EmailHtml::outgoing($html, $htmlFormat, $campaign?->htmlFooter() ?? ''));
+        } elseif ($campaign) {
+            // A plain-text campaign still gets an HTML part, so the footer's
+            // link is a link and not a URL to copy.
+            $email->html(EmailHtml::outgoing(nl2br(e($newText)), EmailHtml::FORMAT_EDITOR, $campaign->htmlFooter()));
         }
 
         $email->getHeaders()->addIdHeader('Message-ID', $messageId);
+
+        if ($campaign) {
+            // RFC 2369 + RFC 8058: the unsubscribe button Gmail, Yahoo and
+            // Apple Mail draw beside the sender, and the one-click POST it
+            // sends. Required by Gmail and Yahoo from bulk senders.
+            $email->getHeaders()->addTextHeader('List-Unsubscribe', '<'.$campaign->unsubscribeUrl.'>');
+            $email->getHeaders()->addTextHeader('List-Unsubscribe-Post', 'List-Unsubscribe=One-Click');
+        }
 
         $files = array_values(array_filter($attachments, fn ($file) => $file instanceof UploadedFile));
         $this->attachFilesToEmail($email, $files);
         $this->attachGalleryFiles($email, $gallery);
 
-        $this->deliver($conversation, $credentials, $password, $email);
+        $sesMessageId = null;
+
+        if ($campaign?->viaSes) {
+            $sesMessageId = $this->deliverViaSes($conversation, $credentials['email'], $recipient, $email, $campaign);
+        } else {
+            $this->deliver($conversation, $credentials, $password, $email);
+        }
 
         $storedAttachments = [...$this->storeFiles($messageId, $files), ...$this->galleryAttachmentMeta($gallery)];
 
@@ -191,6 +214,11 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             'to' => [$recipient],
             'message_id' => $messageId,
         ];
+        if ($sesMessageId !== null) {
+            // Amazon SES may rewrite Message-ID; replies are matched on it too
+            // (EmailInboxSynchronizer), and every SES event names this id.
+            $emailMeta['ses_message_id'] = $sesMessageId;
+        }
         if ($storedAttachments !== []) {
             $emailMeta['attachments'] = $storedAttachments;
         }
@@ -469,6 +497,25 @@ class EmailHandler implements MessageHandlerInterface, MarksMessagesAsRead
             $this->logSendFailure($conversation, $exception);
 
             throw new ConnectionException('Falha ao enviar e-mail pelo servidor SMTP.', 502, previous: $exception);
+        }
+    }
+
+    /**
+     * A campaign e-mail through the platform's Amazon SES account. Returns
+     * SES's message id. Refusals are the campaign's own words (ConnectionException),
+     * the SES wording goes to the log — a "MessageRejected: Email address is
+     * not verified" means nothing to the person reading the campaign report.
+     */
+    private function deliverViaSes(Conversation $conversation, string $from, string $to, Email $email, CampaignEmail $campaign): string
+    {
+        try {
+            return app(SesMailer::class)->send($from, $to, $email, $campaign);
+        } catch (\App\Services\Email\Ses\CampaignHalt $halt) {
+            throw $halt;
+        } catch (\Throwable $exception) {
+            $this->logSendFailure($conversation, $exception);
+
+            throw new ConnectionException('Falha ao enviar o e-mail da campanha.', 502, previous: $exception);
         }
     }
 

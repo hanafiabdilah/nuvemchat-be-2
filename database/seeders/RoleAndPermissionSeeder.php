@@ -200,6 +200,12 @@ class RoleAndPermissionSeeder extends Seeder
             // `manage` writes the words every agent sends in the business's name.
             'email-templates.manage',
 
+            // Sender domains for e-mail campaigns sent through Amazon SES.
+            // Separate from campaigns: it registers the workspace's domain
+            // in the platform's SES account and shows the DNS records that
+            // prove ownership — a setup step, not a sending one.
+            'email-domains.manage',
+
             // External apps: payment gateways and pixels. `view` lists them and
             // the payments flows took; `manage` pastes the keys that move the
             // workspace's money, which is why editing a flow does not imply it.

@@ -18,11 +18,19 @@ class BroadcastRecipient extends Model
         'error',
         'attempts',
         'sent_at',
+        'provider_message_id',
+        'billing',
     ];
 
     protected $casts = [
         'status' => RecipientStatus::class,
         'sent_at' => 'datetime',
+        'delivered_at' => 'datetime',
+        'opened_at' => 'datetime',
+        'clicked_at' => 'datetime',
+        'bounced_at' => 'datetime',
+        'complained_at' => 'datetime',
+        'unsubscribed_at' => 'datetime',
     ];
 
     public function broadcast()

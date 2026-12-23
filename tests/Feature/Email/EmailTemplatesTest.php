@@ -29,6 +29,7 @@ use Symfony\Component\Mailer\Transport\TransportInterface;
 use Symfony\Component\Mime\Email;
 use Symfony\Component\Mime\RawMessage;
 use Tests\Support\BroadcastFixtures;
+use Tests\Support\SesFixtures;
 
 /*
  * Signatures, e-mail templates (tokens + Gallery attachments by reference)
@@ -260,6 +261,8 @@ test('a customer campaign carries the gallery file to each person without copyin
     Queue::fake();
     $user = BroadcastFixtures::user(['broadcasts.view', 'broadcasts.create', 'broadcasts.send', 'customers.view']);
     $connection = templateMailbox($user);
+    // Campaigns only leave through SES, from a verified domain.
+    SesFixtures::ready($user->tenant_id);
     $deck = templateGalleryFile($user->tenant_id);
     $maya = Customer::create(['tenant_id' => $user->tenant_id, 'name' => 'Maya', 'email' => 'maya@example.com']);
 
@@ -274,7 +277,7 @@ test('a customer campaign carries the gallery file to each person without copyin
     $broadcast = Broadcast::findOrFail($id);
     expect($broadcast->payload['gallery_attachments'])->toBe([$deck->id]);
 
-    $transport = templateMailTransport();
+    $transport = SesFixtures::mailer();
     app(BroadcastSender::class)->send($broadcast, BroadcastRecipient::where('broadcast_id', $id)->firstOrFail());
 
     expect($transport->messages[0]->getAttachments())->toHaveCount(1)
